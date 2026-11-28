@@ -118,7 +118,7 @@ const DEFAULTS = {
   recoveryIntervalMs: 10_000,
   readinessIntervalMs: 300_000,
   dependencyCheckIntervalMs: 3_600_000,
-  chainProjectionRefreshMs: 60_000,
+  chainProjectionRefreshMs: 90_000,
   validAfterBackstopSeconds: 3_600,
   challengeTtlSeconds: 600,
   orderReadCapTtlSeconds: 1_800,

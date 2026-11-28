@@ -204,6 +204,7 @@ describe("direct reputation presentation", () => {
     const reader = new DirectReputationReader({
       evidenceRpcUrls: ["https://rpc.example", "https://fallback.example"],
       reputationContract: ADDRESS,
+      finalityTag: "safe",
     } as unknown as StandardRailConfig, baseSepolia, { query } as never, {
       agentIndex: ADDRESS,
       identityRegistry: ADDRESS,
@@ -236,11 +237,14 @@ describe("direct reputation presentation", () => {
     expect(getBlock).toHaveBeenCalledWith({ blockTag: "safe" });
     expect(query).toHaveBeenCalledOnce();
 
+    // An invalidation refreshes at once: the safe head has not moved past
+    // the walk's block, so the refresh makes no log query.
     reader.invalidate();
     const during = await reader.forOutcomes(outcomes);
     expect(during).toBe(first);
     await reader.settled();
     expect(getBlock).toHaveBeenCalledTimes(2);
+    expect(getBlock).toHaveBeenLastCalledWith({ blockTag: "safe" });
     expect(reader.refreshedAt()).toBeInstanceOf(Date);
     expect(fallback.getBlock).not.toHaveBeenCalled();
     expect(fallback.readContract).not.toHaveBeenCalled();
@@ -316,14 +320,17 @@ describe("direct reputation presentation", () => {
         agentIndex: ADDRESS,
         identityRegistry: ADDRESS,
       });
-      const snapshot = (safeBlock: string) => ({ providers: new Map(), services: new Map(), safeBlock });
-      const snapshots = [snapshot("1"), snapshot("2"), snapshot("3")];
+      const projection = (block: bigint) => ({
+        block, keys: [], records: new Map(), recoveriesRecorded: true, versionUnread: false, applied: new Map(),
+      });
       const readOutcomes = vi.fn()
-        .mockResolvedValueOnce(snapshots[0])
+        .mockResolvedValueOnce(projection(1n))
         .mockRejectedValueOnce(new Error("rpc offline"))
-        .mockResolvedValueOnce(snapshots[1])
-        .mockResolvedValueOnce(snapshots[2]);
-      Object.assign(reader as unknown as { readOutcomes: unknown }, { readOutcomes });
+        .mockResolvedValueOnce(projection(2n))
+        .mockResolvedValueOnce(projection(3n));
+      // The chain refresh (a walk or a log pass) is stubbed: this test is about the schedule.
+      Object.assign(reader as unknown as { sync: unknown }, { sync: readOutcomes });
+      const snapshots = ["1", "2", "3"].map((safeBlock) => expect.objectContaining({ safeBlock }));
       const outcomes = [{
         providerAgentId: "1",
         serviceId: SERVICE_ID,
@@ -333,22 +340,22 @@ describe("direct reputation presentation", () => {
 
       // Only the first read waits; a fresh snapshot is served without a refresh.
       expect(reader.refreshedAt()).toBeNull();
-      expect(await reader.forOutcomes(outcomes)).toBe(snapshots[0]);
-      expect(await reader.forOutcomes(outcomes)).toBe(snapshots[0]);
+      expect(await reader.forOutcomes(outcomes)).toEqual(snapshots[0]);
+      expect(await reader.forOutcomes(outcomes)).toEqual(snapshots[0]);
       expect(readOutcomes).toHaveBeenCalledTimes(1);
 
       // A finalized write invalidates: the snapshot stays served while the refresh fails.
       reader.invalidate();
-      expect(await reader.forOutcomes(outcomes)).toBe(snapshots[0]);
+      expect(await reader.forOutcomes(outcomes)).toEqual(snapshots[0]);
       await reader.settled();
       expect(readOutcomes).toHaveBeenCalledTimes(2);
       expect(warn).toHaveBeenCalledTimes(1);
 
       // Still stale, so the next read refreshes again and recovers.
-      expect(await reader.forOutcomes(outcomes)).toBe(snapshots[0]);
+      expect(await reader.forOutcomes(outcomes)).toEqual(snapshots[0]);
       await reader.settled();
       expect(readOutcomes).toHaveBeenCalledTimes(3);
-      expect(await reader.forOutcomes(outcomes)).toBe(snapshots[1]);
+      expect(await reader.forOutcomes(outcomes)).toEqual(snapshots[1]);
       expect(warn).toHaveBeenCalledTimes(1);
       expect(info).toHaveBeenCalledWith("public reputation projection refresh recovered");
 
@@ -357,7 +364,7 @@ describe("direct reputation presentation", () => {
       await vi.advanceTimersByTimeAsync(1_000);
       await reader.settled();
       expect(readOutcomes).toHaveBeenCalledTimes(4);
-      expect(await reader.forOutcomes(outcomes)).toBe(snapshots[2]);
+      expect(await reader.forOutcomes(outcomes)).toEqual(snapshots[2]);
       reader.stop();
       await vi.advanceTimersByTimeAsync(5_000);
       expect(readOutcomes).toHaveBeenCalledTimes(4);
@@ -442,7 +449,9 @@ function recoveryChain(initial: {
     orders: ChainOrder[];
     version: unknown;
     recoveryBatch?: "reject";
-  } = { block: 123n, ...initial };
+    /** What eth_getLogs answers for the reputation contract. */
+    logs: Array<{ eventName: string; args: Record<string, unknown>; blockNumber: bigint; blockHash: Hex; logIndex: number }>;
+  } = { block: 123n, logs: [], ...initial };
   const reads: Array<{ functionName: string; blockNumber: unknown; args?: readonly unknown[] }> = [];
   const answer = (functionName: string, args: readonly unknown[] = []): unknown => {
     const order = () => state.orders.find((item) => item.orderKey === args[0])!;
@@ -481,6 +490,8 @@ function recoveryChain(initial: {
   };
   const client = {
     getBlock: vi.fn(async () => ({ number: state.block })),
+    getLogs: vi.fn(async ({ fromBlock, toBlock }: { fromBlock: bigint; toBlock: bigint }) =>
+      state.logs.filter(({ blockNumber }) => blockNumber >= fromBlock && blockNumber <= toBlock)),
     readContract: vi.fn(async ({ functionName, args, blockNumber }: {
       functionName: string;
       args?: readonly unknown[];
@@ -513,6 +524,8 @@ function recoveryChain(initial: {
   const reader = new DirectReputationReader({
     evidenceRpcUrls: ["https://rpc.example"],
     reputationContract: ADDRESS,
+    finalityTag: "safe",
+    manifest: { chainEvidencePolicy: { payload: { maximumLogPageEvents: 1_000 } } },
   } as unknown as StandardRailConfig, baseSepolia, { query: vi.fn(async () => ({ rows: [] })) } as never, {
     agentIndex: ADDRESS,
     identityRegistry: ADDRESS,
@@ -606,10 +619,15 @@ describe("recovered orders on the record path", () => {
       const first = await reader.forOutcomes(RECOVERY_OUTCOMES);
       expect(first.providers.get("1")).toMatchObject({ completedCount: "1", recoveredCount: "1" });
 
-      // A new completed order lands while the recovery reads start failing.
+      // The contract is upgraded and a new completed order lands while the
+      // version read starts failing: the upgrade makes the refresh a walk.
       state.block = 124n;
       state.orders = [...mixedOrders(), chainOrder("a7", { outcome: 0, outcomeAttestationDelay: 300n })];
       state.version = new Error("rpc offline");
+      state.logs.push(
+        { eventName: "Upgraded", args: { implementation: ADDRESS }, blockNumber: 124n, blockHash: orderKey("b4"), logIndex: 0 },
+        { eventName: "StandardOrderRegistered", args: { orderKey: orderKey("a7") }, blockNumber: 124n, blockHash: orderKey("b4"), logIndex: 1 },
+      );
       reader.invalidate();
       await reader.settled();
 

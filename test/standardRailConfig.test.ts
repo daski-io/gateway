@@ -255,8 +255,8 @@ describe("builder code", () => {
 });
 
 describe("public projection refresh cadence", () => {
-  it("defaults to one minute and accepts a positive override", () => {
-    expect(loadStandardRailConfig(standardEnv()).chainProjectionRefreshMs).toBe(60_000);
+  it("defaults to 90 seconds and accepts a positive override", () => {
+    expect(loadStandardRailConfig(standardEnv()).chainProjectionRefreshMs).toBe(90_000);
     expect(
       loadStandardRailConfig({ ...standardEnv(), CHAIN_PROJECTION_REFRESH_MS: "15000" })
         .chainProjectionRefreshMs,

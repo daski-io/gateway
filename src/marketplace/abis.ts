@@ -42,3 +42,19 @@ export const reputationStorageAbi = parseAbi([
   "function recoveredCount(uint256 providerAgentId) view returns (uint256)",
   "function recoveredByService(bytes32 serviceId) view returns (uint256)",
 ]);
+
+/**
+ * Every ReputationStorage event that changes what `getRecord`,
+ * `refundedAmount` or `getRecovery` answer for an order (each names the order
+ * as its first indexed topic), and the proxy's `Upgraded`, which can change
+ * `version()`. Enums are `uint8` in event signatures.
+ */
+export const reputationStorageEventsAbi = parseAbi([
+  "event StandardOrderRegistered(bytes32 indexed orderKey, bytes32 indexed authorizationKey, uint256 indexed providerAgentId, bytes32 serviceId, address payer, uint256 grossAmount, bool reputationEligible)",
+  "event OutcomeRecorded(bytes32 indexed orderKey, uint256 indexed providerAgentId, address indexed payer, bytes32 serviceId, uint8 outcome, uint256 attestationDelay, bytes32 attestationUid)",
+  "event BuyerConfirmationSubmitted(bytes32 indexed orderKey, uint256 indexed providerAgentId, address indexed payer, bytes32 serviceId, uint8 confirmation, bytes32 attestationUid, bytes32 refUid, uint8 submissionCount)",
+  "event BuyerConfirmationRevoked(bytes32 indexed orderKey, bytes32 indexed attestationUid, uint256 indexed providerAgentId, bytes32 serviceId, address payer, uint8 submissionCount)",
+  "event ReputationRefunded(bytes32 indexed orderKey, bytes32 indexed serviceId, uint256 delta, uint256 cumulativeRefunded, bytes32 refundEvidenceHash)",
+  "event OrderRecoveryRecorded(bytes32 indexed orderKey, uint256 indexed providerAgentId, bytes32 indexed serviceId, bytes32 evidenceHash, bytes32 attestationUid)",
+  "event Upgraded(address indexed implementation)",
+]);

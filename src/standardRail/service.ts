@@ -442,7 +442,7 @@ export class StandardRailService {
       railConfig,
       chain,
       undefined,
-      () => this.reputationReader.invalidate(),
+      (blockNumber) => this.reputationReader.invalidate(blockNumber),
       this.confirmationState,
     );
     this.reviewRecovery = new StandardReviewRecovery(pool,railConfig,chain.id,this.confirmationState,undefined,
