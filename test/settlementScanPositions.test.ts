@@ -1,0 +1,197 @@
+// A used authorization with no AuthorizationUsed event (a cancelled nonce)
+// is scanned on every recovery visit until its order closes. The first visit
+// scans the listing's whole history; later visits only the newer blocks.
+import { describe, expect, it, vi } from "vitest";
+import { StandardChainEvidence } from "../src/standardRail/evidence.js";
+import { LOG_SCAN_OVERLAP_BLOCKS, LogScanPositions } from "../src/standardRail/logScanPositions.js";
+import type { StandardListing } from "../src/standardRail/types.js";
+
+const token = `0x${"11".repeat(20)}` as const;
+const payer = `0x${"22".repeat(20)}` as const;
+const nonce = `0x${"ab".repeat(32)}` as const;
+const otherNonce = `0x${"ac".repeat(32)}` as const;
+const settlement = `0x${"cd".repeat(32)}` as const;
+const cancellation = `0x${"ce".repeat(32)}` as const;
+const blockHash = `0x${"ef".repeat(32)}` as const;
+const listing = {
+  manifest: { payload: { splitterActivationBlockNumber: "100" } },
+  commitment: { payload: { canonicalToken: token } },
+} as unknown as StandardListing;
+
+type LogRange = { fromBlock: bigint; toBlock: bigint; args: { nonce: string } };
+type Log = { transactionHash: string | null };
+
+/** One chain: its heads, the authorization's state and the logs any range returns. */
+function harness() {
+  const chain = {
+    head: 25_100n,
+    finalized: 25_000n,
+    used: true,
+    logs: (_range: LogRange): Log[] => [],
+  };
+  const client = {
+    getBlockNumber: vi.fn(async () => chain.head),
+    getBlock: vi.fn(async () => ({ number: chain.finalized, hash: blockHash, timestamp: 1_000n })),
+    readContract: vi.fn(async () => chain.used),
+    getLogs: vi.fn(async (range: LogRange): Promise<Log[]> => chain.logs(range)),
+  };
+  const evidence = Object.assign(Object.create(StandardChainEvidence.prototype), {
+    logScans: new LogScanPositions(),
+    config: { finalityTag: "finalized", manifest: { chainEvidencePolicy: { payload: { maximumLogPageEvents: 100 } } } },
+    observe: (_operation: string, work: (endpoint: unknown) => Promise<unknown>) => work({ client }),
+    tokenPolicyFacts: vi.fn(async () => undefined),
+  }) as StandardChainEvidence;
+  const ranges = () => {
+    const seen = client.getLogs.mock.calls.map(([range]) => [range.fromBlock, range.toBlock]);
+    client.getLogs.mockClear();
+    return seen;
+  };
+  return { evidence, client, chain, ranges };
+}
+
+const find = (evidence: StandardChainEvidence, forNonce: `0x${string}` = nonce) =>
+  evidence.findSettlementTransaction({ listing, payer, nonce: forNonce });
+const unpaid = (evidence: StandardChainEvidence) =>
+  evidence.proveAuthorizationUnpaid({ token, payer, nonce, validBefore: 5_000, fromBlock: 101n });
+
+describe("the settlement search of a cancelled authorization", () => {
+  it("scans the whole history first, then only the blocks after the last scan with a reorg overlap", async () => {
+    const h = harness();
+    expect(await find(h.evidence)).toBeNull();
+    expect(h.ranges()).toEqual([[101n, 10_100n], [10_101n, 20_100n], [20_101n, 25_100n]]);
+
+    h.chain.head = 25_115n;
+    expect(await find(h.evidence)).toBeNull();
+    expect(h.ranges()).toEqual([[25_101n - LOG_SCAN_OVERLAP_BLOCKS, 25_115n]]);
+
+    h.chain.head = 25_130n;
+    expect(await find(h.evidence)).toBeNull();
+    expect(h.ranges()).toEqual([[25_116n - LOG_SCAN_OVERLAP_BLOCKS, 25_130n]]);
+    expect(h.client.readContract).toHaveBeenCalledTimes(3);
+  });
+
+  it("finds a settlement that appears in the newer blocks, and keeps reading them until it closes", async () => {
+    const h = harness();
+    await find(h.evidence);
+    h.ranges();
+    h.chain.head = 25_120n;
+    h.chain.logs = (range) => range.toBlock >= 25_110n ? [{ transactionHash: settlement }] : [];
+    expect(await find(h.evidence)).toBe(settlement);
+    expect(h.ranges()).toEqual([[25_101n - LOG_SCAN_OVERLAP_BLOCKS, 25_120n]]);
+    // A found settlement records nothing: the next visit reads the same blocks.
+    h.chain.head = 25_125n;
+    expect(await find(h.evidence)).toBe(settlement);
+    expect(h.ranges()).toEqual([[25_101n - LOG_SCAN_OVERLAP_BLOCKS, 25_125n]]);
+  });
+
+  it("still refuses an ambiguous use history in the newer blocks", async () => {
+    const h = harness();
+    await find(h.evidence);
+    h.chain.head = 25_120n;
+    h.chain.logs = () => [{ transactionHash: settlement }, { transactionHash: settlement }];
+    await expect(find(h.evidence)).rejects.toThrow("Authorization use history is ambiguous");
+  });
+
+  it("scans nothing while the authorization is unused, and then starts from the activation", async () => {
+    const h = harness();
+    h.chain.used = false;
+    expect(await find(h.evidence)).toBeNull();
+    expect(h.client.getLogs).not.toHaveBeenCalled();
+    h.chain.used = true;
+    expect(await find(h.evidence)).toBeNull();
+    expect(h.ranges()[0]).toEqual([101n, 10_100n]);
+  });
+
+  it("does not advance past a scan that failed", async () => {
+    const h = harness();
+    await find(h.evidence);
+    h.ranges();
+    h.chain.head = 25_200n;
+    h.chain.logs = () => { throw new Error("endpoint failed"); };
+    await expect(find(h.evidence)).rejects.toThrow("endpoint failed");
+    h.ranges();
+    h.chain.logs = () => [];
+    expect(await find(h.evidence)).toBeNull();
+    expect(h.ranges()).toEqual([[25_101n - LOG_SCAN_OVERLAP_BLOCKS, 25_200n]]);
+  });
+
+  it("keeps what it knows when an endpoint behind the last one answers", async () => {
+    const h = harness();
+    await find(h.evidence);
+    h.ranges();
+    h.chain.head = 25_050n;
+    expect(await find(h.evidence)).toBeNull();
+    expect(h.ranges()).toEqual([[25_101n - LOG_SCAN_OVERLAP_BLOCKS, 25_050n]]);
+    h.chain.head = 25_110n;
+    expect(await find(h.evidence)).toBeNull();
+    expect(h.ranges()).toEqual([[25_101n - LOG_SCAN_OVERLAP_BLOCKS, 25_110n]]);
+  });
+
+  it("keeps each order's position apart", async () => {
+    const h = harness();
+    await find(h.evidence);
+    h.ranges();
+    expect(await find(h.evidence, otherNonce)).toBeNull();
+    expect(h.ranges()[0]).toEqual([101n, 10_100n]);
+  });
+});
+
+describe("the cancellation search of a parked authorization", () => {
+  it("scans to the finality tag from the activation first, then only newer blocks", async () => {
+    const h = harness();
+    expect(await unpaid(h.evidence)).toBeNull();
+    expect(h.client.getBlock).toHaveBeenCalledWith({ blockTag: "finalized" });
+    expect(h.ranges()).toEqual([[101n, 10_100n], [10_101n, 20_100n], [20_101n, 25_000n]]);
+
+    h.chain.finalized = 25_015n;
+    expect(await unpaid(h.evidence)).toBeNull();
+    expect(h.ranges()).toEqual([[25_001n - LOG_SCAN_OVERLAP_BLOCKS, 25_015n]]);
+  });
+
+  it("proves a cancellation that reaches the finality tag later", async () => {
+    const h = harness();
+    await unpaid(h.evidence);
+    h.ranges();
+    h.chain.finalized = 25_030n;
+    h.chain.logs = (range) => range.toBlock >= 25_020n ? [{ transactionHash: cancellation }] : [];
+    expect(await unpaid(h.evidence)).toMatchObject({
+      kind: "finalized-cancellation", transactionHash: cancellation, blockNumber: "25030",
+    });
+    expect(h.ranges()).toEqual([[25_001n - LOG_SCAN_OVERLAP_BLOCKS, 25_030n]]);
+  });
+
+  it("scans nothing while the authorization is unused at the finality tag", async () => {
+    const h = harness();
+    h.chain.used = false;
+    expect(await unpaid(h.evidence)).toBeNull();
+    expect(h.client.getLogs).not.toHaveBeenCalled();
+  });
+
+  it("is a search of its own, apart from the settlement search", async () => {
+    const h = harness();
+    await find(h.evidence);
+    h.ranges();
+    await unpaid(h.evidence);
+    expect(h.ranges()[0]).toEqual([101n, 10_100n]);
+  });
+});
+
+describe("log scan positions", () => {
+  it("never resumes below the origin", () => {
+    const positions = new LogScanPositions();
+    positions.noMatchThrough("order", 110n);
+    expect(positions.fromBlock("order", 101n)).toBe(101n);
+    expect(positions.fromBlock("unknown", 101n)).toBe(101n);
+  });
+
+  it("forgets the least recently scanned order past its bound", () => {
+    const positions = new LogScanPositions(2);
+    positions.noMatchThrough("first", 1_000n);
+    positions.noMatchThrough("second", 1_000n);
+    positions.noMatchThrough("first", 1_010n);
+    positions.noMatchThrough("third", 1_000n);
+    expect(positions.fromBlock("second", 1n)).toBe(1n);
+    expect(positions.fromBlock("first", 1n)).toBe(1_011n - LOG_SCAN_OVERLAP_BLOCKS);
+    expect(positions.fromBlock("third", 1n)).toBe(1_001n - LOG_SCAN_OVERLAP_BLOCKS);
+  });
+});
