@@ -72,6 +72,10 @@ function fakeChain() {
     countUnavailable: false,
     /** The finality tag's head when it lags the newest block (null: the newest block). */
     safe: null as bigint | null,
+    /** Blocks the finality tag's head lags the newest block by, when `safe` is null. */
+    safeLag: 0n,
+    /** Each head read finds one more block mined. */
+    mineOnRead: false,
     /** Writes land in the current block instead of mining one each. */
     sameBlock: false,
   };
@@ -120,7 +124,8 @@ function fakeChain() {
   const client = {
     getBlock: vi.fn(async () => {
       reads.getBlock++;
-      return { number: state.safe ?? state.head };
+      if (state.mineOnRead) state.head += 1n;
+      return { number: state.safe ?? state.head - state.safeLag };
     }),
     getLogs: vi.fn(async ({ fromBlock, toBlock }: { fromBlock: bigint; toBlock: bigint }) => {
       reads.getLogs.push({ fromBlock, toBlock });
@@ -795,7 +800,7 @@ describe("event-driven reputation projection", () => {
     });
   });
 
-  it("refreshes every 10 seconds after Daski's own write until the head reaches its block, for at most 5 minutes", async () => {
+  it("refreshes after Daski's own write at doubling gaps until the head reaches its block, for at most 5 minutes", async () => {
     vi.useFakeTimers();
     const chain = fakeChain();
     chain.register(key("a1"));
@@ -810,13 +815,18 @@ describe("event-driven reputation projection", () => {
     reader.invalidate(chain.state.head);
     await reader.settled();
     expect(chain.take()).toMatchObject({ getBlock: 1, getLogs: [] });
-    // Each catch-up refresh whose head has not moved is a single block read.
-    await vi.advanceTimersByTimeAsync(10_000);
+    // Each catch-up refresh whose head has not moved is a single block read:
+    // 10 seconds after the write, then 20 seconds after that.
+    await vi.advanceTimersByTimeAsync(9_999);
+    expect(chain.take().getBlock).toBe(0);
+    await vi.advanceTimersByTimeAsync(1);
     await reader.settled();
     expect(chain.take()).toMatchObject({ getBlock: 1, getLogs: [], multicalls: [], readContract: [] });
+    await vi.advanceTimersByTimeAsync(19_999);
+    expect(chain.take().getBlock).toBe(0);
 
     chain.state.safe = null;
-    await vi.advanceTimersByTimeAsync(10_000);
+    await vi.advanceTimersByTimeAsync(1);
     await reader.settled();
     expect(chain.take().getLogs).toHaveLength(1);
     expect((await reader.forOutcomes(OUTCOMES)).services.get(SERVICE)?.completedCount).toBe("1");
@@ -824,23 +834,23 @@ describe("event-driven reputation projection", () => {
     await vi.advanceTimersByTimeAsync(60_000);
     expect(chain.take().getBlock).toBe(0);
 
-    // A head that never reaches the write: refreshes every 10 seconds, for 5 minutes.
+    // A head that never reaches the write: at once, then 10, 30, 70 and 150
+    // seconds after it; the next gap would end past the 5-minute limit.
     chain.state.safe = chain.state.head;
     chain.confirm(key("a1"), 1);
     reader.invalidate(chain.state.head);
     await reader.settled();
-    await vi.advanceTimersByTimeAsync(5 * 60_000 + 30_000);
+    await vi.advanceTimersByTimeAsync(6 * 60_000);
     await reader.settled();
     const waited = chain.take();
-    expect(waited.getBlock).toBeGreaterThanOrEqual(30);
-    expect(waited.getBlock).toBeLessThanOrEqual(32);
+    expect(waited.getBlock).toBe(5);
     expect(waited.getLogs).toEqual([]);
     await vi.advanceTimersByTimeAsync(60_000);
     expect(chain.take().getBlock).toBe(0);
     reader.stop();
   });
 
-  it("skips a scheduled refresh within half an interval of another", async () => {
+  it("skips a scheduled refresh within 15 seconds of another", async () => {
     vi.useFakeTimers();
     const chain = fakeChain();
     chain.register(key("a1"));
@@ -857,10 +867,74 @@ describe("event-driven reputation projection", () => {
     await vi.advanceTimersByTimeAsync(10_000);
     await reader.settled();
     expect(chain.take().getBlock).toBe(0);
-    // The tick at 180 runs.
-    await vi.advanceTimersByTimeAsync(90_000);
+    // A refresh 20 seconds before the tick at 180 does not stand in for it.
+    await vi.advanceTimersByTimeAsync(70_000);
+    chain.mine();
+    reader.invalidate();
+    await reader.settled();
+    chain.take();
+    await vi.advanceTimersByTimeAsync(20_000);
     await reader.settled();
     expect(chain.take().getBlock).toBe(1);
     reader.stop();
+  });
+
+  it("ends a log failure streak only when a log query answers", async () => {
+    const chain = fakeChain();
+    chain.register(key("a1"));
+    const reader = readerFor(chain.client);
+    await reader.forOutcomes(OUTCOMES);
+
+    chain.state.refuseLogs = true;
+    chain.mine();
+    await refresh(reader);
+    // A pass with no new blocks makes no log query, so it proves nothing.
+    await refresh(reader);
+    expect(chain.take().getLogs).toHaveLength(1);
+    chain.mine();
+    await refresh(reader);
+    const failures = () => warn.mock.calls.filter((call: unknown[]) =>
+      String(call[0]).startsWith("public reputation log query failed"));
+    expect(failures()).toHaveLength(1);
+    expect(info).not.toHaveBeenCalledWith("public reputation log cursor recovered");
+
+    chain.state.refuseLogs = false;
+    chain.mine();
+    await refresh(reader);
+    expect(info).toHaveBeenCalledWith("public reputation log cursor recovered");
+  });
+
+  it("makes no catch-up refreshes while the log query is refused", async () => {
+    vi.useFakeTimers();
+    const chain = fakeChain();
+    chain.register(key("a1"));
+    chain.mine(40n);
+    const reader = readerFor(chain.client);
+    await reader.forOutcomes(OUTCOMES);
+
+    // The log query starts failing: the refresh reads every record.
+    chain.state.refuseLogs = true;
+    chain.mine();
+    await refresh(reader);
+    expect(walked(chain.take())).toBe(true);
+
+    // A write lands above a finality head that keeps moving but lags it, so
+    // each catch-up refresh would find new blocks and read every record again.
+    chain.mine(10n);
+    chain.outcome(key("a1"), 0, 30n);
+    chain.state.safeLag = 8n;
+    chain.state.mineOnRead = true;
+    reader.invalidate(chain.state.head);
+    await reader.settled();
+    // The write's own refresh, as before...
+    const own = chain.take();
+    expect(own.getBlock).toBe(2);
+    expect(walked(own)).toBe(true);
+    // ...and nothing until the ordinary schedule.
+    await vi.advanceTimersByTimeAsync(5 * 60_000);
+    await reader.settled();
+    const after = chain.take();
+    expect(after.getBlock).toBe(0);
+    expect(walked(after)).toBe(false);
   });
 });

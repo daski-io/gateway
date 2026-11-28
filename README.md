@@ -106,9 +106,9 @@ steady-state prompt is `Use Daski to [your task]`.
   renamed fields, type changes, and semantic changes require a new schema
   version. The reputation projection behind it is refreshed in the
   background (`CHAIN_PROJECTION_REFRESH_MS`, 90 seconds by default) and at
-  once after every finalized reputation write, then every 10 seconds for at
-  most 5 minutes until `CHAIN_FINALITY_TAG` reaches that write's block, so
-  requests never wait on the chain. Every record is read at startup, once a
+  once after every finalized reputation write, then after 10, 20, 40 and 80
+  seconds until `CHAIN_FINALITY_TAG` reaches that write's block (not while
+  the log query is failing), so requests never wait on the chain. Every record is read at startup, once a
   day, and when the hourly record count differs from the projection; in
   between, each refresh asks for the ReputationStorage events since the last
   processed block at `CHAIN_FINALITY_TAG` (re-reading a 32-block margin below
