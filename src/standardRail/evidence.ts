@@ -515,13 +515,29 @@ export class StandardChainEvidence {
     nonce: Hex;
   }): Promise<Hex | null> {
     return this.observe("evidence.findSettlement", async ({ client }) => {
+      const token = getAddress(args.listing.commitment.payload.canonicalToken);
       const head = await client.getBlockNumber();
+      // The token marks an authorization used in the call that emits its
+      // AuthorizationUsed event, and the mark never clears. Unused at this
+      // head means no such event at or below it, so the scan below, a request
+      // per 10,000 blocks since the splitter's activation, is skipped. An
+      // unpaid order is visited on every recovery pass until it closes; on
+      // 2026-11-28 one stuck sandbox order repeated that scan for 14 hours
+      // and used up the RPC provider's daily quota.
+      const used = await client.readContract({
+        address: token,
+        abi: transferAuthorizationAbi,
+        functionName: "authorizationState",
+        args: [args.payer, args.nonce],
+        blockNumber: head,
+      });
+      if (!used) return null;
       const logs = await this.boundedLogs({
         fromBlock: BigInt(args.listing.manifest.payload.splitterActivationBlockNumber) + 1n,
         toBlock: head,
         maxEvents: this.config.manifest.chainEvidencePolicy.payload.maximumLogPageEvents,
         load: (fromBlock, toBlock) => client.getLogs({
-          address: getAddress(args.listing.commitment.payload.canonicalToken),
+          address: token,
           event: authorizationUsedEvent,
           args: { authorizer: args.payer, nonce: args.nonce },
           fromBlock,
