@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { StandardChainEvidence } from "../src/standardRail/evidence.js";
+import { LogScanPositions } from "../src/standardRail/logScanPositions.js";
 import type { StandardListing } from "../src/standardRail/types.js";
 
 const token = `0x${"11".repeat(20)}` as const;
@@ -24,6 +25,7 @@ function harness(used: boolean, logs: UseLog[]) {
     getLogs: vi.fn(async (_range: LogRange): Promise<UseLog[]> => logs),
   };
   const evidence = Object.assign(Object.create(StandardChainEvidence.prototype), {
+    logScans: new LogScanPositions(),
     config: { manifest: { chainEvidencePolicy: { payload: { maximumLogPageEvents: 100 } } } },
     observe: (_operation: string, work: (endpoint: unknown) => Promise<unknown>) => work({ client }),
   }) as StandardChainEvidence;

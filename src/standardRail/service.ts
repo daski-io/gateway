@@ -343,6 +343,7 @@ export class StandardRailService {
     value: Promise<Awaited<ReturnType<StandardOperationalHealth["read"]>>>;
   } | null = null;
   private readinessInterval: NodeJS.Timeout | null = null;
+  private dependencyInterval: NodeJS.Timeout | null = null;
   private signerProbeInterval: NodeJS.Timeout | null = null;
   private readinessRetry: NodeJS.Timeout | null = null;
   private readinessRefresh: Promise<void> | null = null;
@@ -541,11 +542,18 @@ export class StandardRailService {
     this.reputationWorker.start();
     this.readinessInterval = setInterval(() => {
       void this.assetFederation.activateAdmissions().catch(() => undefined);
-      void this.refreshDependencyReadiness().catch(() => undefined);
       void verifySigners(this.railConfig.signers).catch((error) =>
         logger.warn("gateway signer attachment check failed", { error }));
     }, this.railConfig.readinessIntervalMs);
     this.readinessInterval.unref();
+    // The dependency checks only set /health/ready: deposits, releases and
+    // screening prove the token and oracle again when they use them. They
+    // read the chain seven times, so they run hourly by default; a failure
+    // still retries within 30 seconds (scheduleReadinessRetry).
+    this.dependencyInterval = setInterval(() => {
+      void this.refreshDependencyReadiness().catch(() => undefined);
+    }, this.railConfig.dependencyCheckIntervalMs);
+    this.dependencyInterval.unref();
     // An unhealthy signer gets a harmless probe: live sales are refused
     // before anything is signed, so they cannot restore its health.
     this.signerProbeInterval = setInterval(() => {
@@ -670,6 +678,8 @@ export class StandardRailService {
   async stop(): Promise<void> {
     if (this.readinessInterval) clearInterval(this.readinessInterval);
     this.readinessInterval = null;
+    if (this.dependencyInterval) clearInterval(this.dependencyInterval);
+    this.dependencyInterval = null;
     if (this.signerProbeInterval) clearInterval(this.signerProbeInterval);
     this.signerProbeInterval = null;
     if (this.readinessRetry) clearTimeout(this.readinessRetry);
@@ -683,6 +693,9 @@ export class StandardRailService {
     ]);
   }
 
+  // The last dependency check's verdict, held until the next check: it has
+  // no age limit, so the hourly cadence never turns /health/ready unready by
+  // itself. Only a failed check does, and that retries within 30 seconds.
   areDependenciesReady(): boolean {
     return this.dependenciesReady;
   }
@@ -745,13 +758,13 @@ export class StandardRailService {
     return this.readinessRefresh;
   }
 
-  // The steady readiness cadence is slow to spare RPC quota; a failed probe must clear faster.
+  // The steady dependency cadence is slow to spare RPC quota; a failed probe must clear faster.
   private scheduleReadinessRetry(): void {
-    if (!this.readinessInterval || this.readinessRetry) return;
+    if (!this.dependencyInterval || this.readinessRetry) return;
     this.readinessRetry = setTimeout(() => {
       this.readinessRetry = null;
       void this.refreshDependencyReadiness().catch(() => undefined);
-    }, Math.min(30_000, this.railConfig.readinessIntervalMs));
+    }, Math.min(30_000, this.railConfig.dependencyCheckIntervalMs));
     this.readinessRetry.unref();
   }
 

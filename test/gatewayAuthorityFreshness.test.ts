@@ -161,6 +161,17 @@ async function setup(paymentRequired = true) {
     .mockResolvedValue(provider);
   const getService = vi.spyOn(ViemMarketplaceChainReader.prototype, "getService")
     .mockResolvedValue(chainService);
+  // The refresh reads the same live facts through its one batched read; each
+  // case below sets them through getProvider and getService, which the
+  // activation and registration paths still read.
+  const getRegistrationAuthority = vi.spyOn(ViemMarketplaceChainReader.prototype, "getRegistrationAuthority")
+    .mockImplementation(async function (this: ViemMarketplaceChainReader, agentId, id) {
+      const [{ standardReputation: _reputation, ...row }, rawProvider] = await Promise.all([
+        this.getService(id), this.getProvider(agentId),
+      ]);
+      const live = rawProvider as typeof provider;
+      return { blockNumber: "1", service: row, provider: live };
+    });
   const raw = rawCard(paymentRequired);
   const loadCard = vi.spyOn(cardFetch, "fetchProviderCardJson").mockResolvedValue(raw);
   const card = parseProviderServiceCard(raw, {
@@ -255,7 +266,7 @@ async function setup(paymentRequired = true) {
     (value) => registrationService.refreshRegistration(value), {} as DirectReputationReader,
   );
   return {
-    record, intent, evidence, provider, chainService, getProvider, getService, loadCard,
+    record, intent, evidence, provider, chainService, getProvider, getService, getRegistrationAuthority, loadCard,
     create, refreshed, refreshFailed, stopNewCommerce, activate, verify,
     registrationService, catalog, root, now,
   };
@@ -353,7 +364,9 @@ describe("gateway authority freshness", () => {
   it("renews freshness after successful live authority and card validation", async () => {
     const test = await setup();
     vi.setSystemTime(test.now.getTime() + 301_000);
+    test.getRegistrationAuthority.mockClear();
     await test.registrationService.refreshRegistration(test.record);
+    expect(test.getRegistrationAuthority).toHaveBeenCalledExactlyOnceWith(BigInt(providerAgentId), serviceId);
     expect(test.refreshed).toHaveBeenCalledOnce();
     expect(test.record.lastRefreshedAt?.getTime()).toBe(Date.now());
     expect(test.refreshFailed).not.toHaveBeenCalled();

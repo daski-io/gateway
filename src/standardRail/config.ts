@@ -47,7 +47,14 @@ export interface StandardRailConfig {
   dispatchTimeoutMs: number;
   leaseSeconds: number;
   recoveryIntervalMs: number;
+  /** Servicing admissions and the Privy signer attachment check. */
   readinessIntervalMs: number;
+  /**
+   * The token, screening oracle, facilitator and rail checks behind
+   * /health/ready. Deposits, releases and screening prove these again when
+   * they use them, so this cadence only spares RPC quota.
+   */
+  dependencyCheckIntervalMs: number;
   /** Background refresh cadence of the public reputation projection. */
   chainProjectionRefreshMs: number;
   validAfterBackstopSeconds: number;
@@ -110,6 +117,7 @@ const DEFAULTS = {
   leaseSeconds: 45,
   recoveryIntervalMs: 10_000,
   readinessIntervalMs: 300_000,
+  dependencyCheckIntervalMs: 3_600_000,
   chainProjectionRefreshMs: 60_000,
   validAfterBackstopSeconds: 3_600,
   challengeTtlSeconds: 600,
@@ -374,6 +382,12 @@ export function loadStandardRailConfig(
     leaseSeconds: integer(env, "STANDARD_RAIL_LEASE_SECONDS", DEFAULTS.leaseSeconds),
     recoveryIntervalMs: integer(env, "STANDARD_RAIL_RECOVERY_INTERVAL_MS", DEFAULTS.recoveryIntervalMs),
     readinessIntervalMs: integer(env, "STANDARD_RAIL_READINESS_INTERVAL_MS", DEFAULTS.readinessIntervalMs),
+    // Capped at the longest timer delay Node keeps; a longer one fires every millisecond.
+    dependencyCheckIntervalMs: Math.min(integer(
+      env,
+      "STANDARD_RAIL_DEPENDENCY_CHECK_INTERVAL_MS",
+      DEFAULTS.dependencyCheckIntervalMs,
+    ), 2_147_483_647),
     chainProjectionRefreshMs: integer(
       env,
       "CHAIN_PROJECTION_REFRESH_MS",

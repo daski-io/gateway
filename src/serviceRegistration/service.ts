@@ -5,6 +5,7 @@ import {
   withRecovered,
   type MarketplaceChainReader,
   type MarketplaceServiceRecord,
+  type MarketplaceServiceRow,
 } from "../marketplace/reader.js";
 import { canonicalHash } from "../standardRail/canonical.js";
 import type { StandardRailConfig } from "../standardRail/config.js";
@@ -87,7 +88,7 @@ function providerAuthority(raw: unknown, expectedAgentId: string): ProviderAutho
 }
 
 function assertServiceMatches(
-  service: MarketplaceServiceRecord,
+  service: MarketplaceServiceRow,
   expected: {
     providerAgentId: string;
     serviceId: Hex;
@@ -1146,13 +1147,14 @@ export class ServiceRegistrationService {
       await this.store.refreshFailed(record.registrationId, SCHEMA_BUDGET_QUARANTINE_CODE);
       return;
     }
-    let service: MarketplaceServiceRecord;
+    let service: MarketplaceServiceRow;
     let rawProvider: unknown;
     try {
-      [service, rawProvider] = await Promise.all([
-        this.marketplace.getService(record.serviceId),
-        this.marketplace.getProvider(BigInt(record.providerAgentId)),
-      ]);
+      // One block read and one multicall of exactly the facts checked below.
+      ({ service, provider: rawProvider } = await this.marketplace.getRegistrationAuthority(
+        BigInt(record.providerAgentId),
+        record.serviceId,
+      ));
     } catch {
       await this.store.refreshFailed(record.registrationId, "CHAIN_AUTHORITY_UNAVAILABLE");
       return;

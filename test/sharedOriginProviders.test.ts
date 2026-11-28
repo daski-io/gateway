@@ -621,9 +621,10 @@ describe("the retained-contract check for two providers on one origin", () => {
       refreshed: vi.fn(async () => undefined),
     };
     const marketplace = {
-      getService: async () => provider.chainService,
-      getProvider: async () => ({
-        agentId: providerAgentId, active: true, identity: { owner: provider.owner, agentWallet: SHARED_WALLET },
+      getRegistrationAuthority: async () => ({
+        blockNumber: "1",
+        service: provider.chainService,
+        provider: { agentId: providerAgentId, active: true, identity: { owner: provider.owner, agentWallet: SHARED_WALLET } },
       }),
     } as unknown as MarketplaceChainReader;
     const service = new ServiceRegistrationService(

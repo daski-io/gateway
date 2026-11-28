@@ -194,6 +194,11 @@ steady-state prompt is `Use Daski to [your task]`.
   additive `recovery` (see [recovered orders](#recovered-orders)).
 - `/mcp` redirects to the website's MCP server.
 - `/health/live` and `/health/ready` report process and dependency readiness.
+  The token, screening oracle, facilitator and rail checks behind
+  `dependencies.standardRail` run hourly
+  (`STANDARD_RAIL_DEPENDENCY_CHECK_INTERVAL_MS`, default 3600000) and a failed
+  one again within 30 seconds; deposits, releases and screening prove the
+  token and oracle again when they use them.
 - `GET /public/v1/status` answers `{"salesOpen":true}`, or `salesOpen: false`
   with the operator's `reason`, `since` and `until` during a
   [sales outage](docs/release-controls.md#sales-outage), when new quotes,

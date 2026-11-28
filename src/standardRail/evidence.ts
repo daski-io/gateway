@@ -24,6 +24,7 @@ import { chainLogsHash } from "./chainLogHash.js";
 import { hasRequiredConfirmations } from "./finality.js";
 import type { StandardListing, StandardOrderRecord } from "./types.js";
 import { loadLogsPaged, loadNewestLogs } from "./chainLogPagination.js";
+import { LogScanPositions } from "./logScanPositions.js";
 import {
   assertActivationCheckpoint,
   compareEvidencePosition,
@@ -131,6 +132,11 @@ function positioned(event: {
   };
 }
 
+/** One order's log search: its event, token, authorization and first block. */
+function logScanKey(event: "settlement" | "cancellation", token: Address, payer: Address, nonce: Hex, origin: bigint): string {
+  return [event, getAddress(token), getAddress(payer), nonce.toLowerCase(), origin.toString()].join(":");
+}
+
 function normalizeTransfers(logs: readonly unknown[]): TransferEvidence[] {
   return parseEventLogs({
     abi: erc20Abi,
@@ -188,6 +194,8 @@ export class StandardChainEvidence {
   private readonly clients;
   private readonly screeningClients;
   private readonly wallet;
+  /** Where each order's settlement and cancellation searches last found nothing. */
+  private readonly logScans = new LogScanPositions();
 
   constructor(
     private readonly config: StandardRailConfig,
@@ -489,14 +497,19 @@ export class StandardChainEvidence {
       await args.onObserved?.({ blockNumber: block.number.toString(), blockHash: block.hash,
         blockTimestamp: block.timestamp.toString(), nonceUsed: used, validBefore: args.validBefore });
       if (used) {
+        // A parked order is visited until it closes, with no deadline. Each
+        // visit after the first scans only the blocks after the last one
+        // that found nothing (LogScanPositions), still to the finality tag.
+        const scan = logScanKey("cancellation", args.token, args.payer, args.nonce, args.fromBlock);
         const cancellations = await this.boundedLogs({
-          fromBlock: args.fromBlock, toBlock: block.number,
+          fromBlock: this.logScans.fromBlock(scan, args.fromBlock), toBlock: block.number,
           maxEvents: this.config.manifest.chainEvidencePolicy.payload.maximumLogPageEvents,
           load: (fromBlock, toBlock) => client.getLogs({
             address: args.token, event: parseAbiItem("event AuthorizationCanceled(address indexed authorizer,bytes32 indexed nonce)"),
             args: { authorizer: args.payer, nonce: args.nonce }, fromBlock, toBlock,
           }),
         });
+        if (cancellations.length === 0) this.logScans.noMatchThrough(scan, block.number);
         if (cancellations.length !== 1 || !cancellations[0]!.transactionHash) return null;
         return { kind: "finalized-cancellation", token: args.token, payer: args.payer, nonce: args.nonce,
           transactionHash: cancellations[0]!.transactionHash, blockNumber: block.number.toString(),
@@ -532,8 +545,15 @@ export class StandardChainEvidence {
         blockNumber: head,
       });
       if (!used) return null;
+      // Used with no AuthorizationUsed event is a cancellation, and a
+      // cancelled nonce is never used afterwards, so such an order scans in
+      // vain on every visit until it closes. The first visit scans from the
+      // splitter's activation; later ones only the blocks after the last
+      // scan that found nothing (LogScanPositions).
+      const origin = BigInt(args.listing.manifest.payload.splitterActivationBlockNumber) + 1n;
+      const scan = logScanKey("settlement", token, args.payer, args.nonce, origin);
       const logs = await this.boundedLogs({
-        fromBlock: BigInt(args.listing.manifest.payload.splitterActivationBlockNumber) + 1n,
+        fromBlock: this.logScans.fromBlock(scan, origin),
         toBlock: head,
         maxEvents: this.config.manifest.chainEvidencePolicy.payload.maximumLogPageEvents,
         load: (fromBlock, toBlock) => client.getLogs({
@@ -544,7 +564,10 @@ export class StandardChainEvidence {
           toBlock,
         }),
       });
-      if (logs.length === 0) return null;
+      if (logs.length === 0) {
+        this.logScans.noMatchThrough(scan, head);
+        return null;
+      }
       if (logs.length !== 1 || !logs[0]!.transactionHash) {
         throw new Error("Authorization use history is ambiguous");
       }

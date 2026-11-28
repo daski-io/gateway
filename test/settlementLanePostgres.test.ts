@@ -112,4 +112,19 @@ describe("orders of one listing settle side by side", () => {
     expect(await lease("settlement", [verified])).toBe(ambiguous);
     expect(await lease("settlement", [verified])).toBeNull();
   });
+
+  it.each(["VERIFY_REJECTED", "SETTLEMENT_FAILED", "EXTERNAL_OR_UNPROVEN_DEPOSIT"])(
+    "visits %s at most every 30 seconds, on the main lane only", async (state) => {
+      await pool.query("UPDATE standard_orders SET state='FULFILLED'");
+      const order = await seeded(hash("8"), state, { authorized: true });
+      // Due 30 seconds after its last change, and never visited yet.
+      expect(await lease("settlement")).toBeNull();
+      expect(await lease("all")).toBe(order);
+      // A visit that changed nothing holds it back for 30 seconds, not one 10-second pass.
+      await pool.query("UPDATE standard_orders SET recovery_checked_at=now()-interval '11 seconds' WHERE order_id=$1", [order]);
+      expect(await lease("all")).toBeNull();
+      await pool.query("UPDATE standard_orders SET recovery_checked_at=now()-interval '31 seconds' WHERE order_id=$1", [order]);
+      expect(await lease("settlement")).toBeNull();
+      expect(await lease("all")).toBe(order);
+    });
 });
