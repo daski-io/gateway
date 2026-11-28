@@ -1,6 +1,7 @@
 import type { Address, Hex } from "viem";
 import type {
   MarketplaceChainReader,
+  MarketplaceRegistrationAuthority,
   MarketplaceServiceRecord,
   RecoveredFigure,
 } from "./reader.js";
@@ -48,6 +49,11 @@ export class CachedMarketplaceChainReader implements MarketplaceChainReader {
 
   getService(serviceId: Hex): Promise<MarketplaceServiceRecord> {
     return this.cached(`service:${serviceId.toLowerCase()}`, () => this.source.getService(serviceId));
+  }
+
+  // Never cached: it is the live authority read that renews purchase freshness.
+  getRegistrationAuthority(agentId: bigint, serviceId: Hex): Promise<MarketplaceRegistrationAuthority> {
+    return this.source.getRegistrationAuthority(agentId, serviceId);
   }
 
   // Keyed by the safe block it was read at, so it pairs with the cached

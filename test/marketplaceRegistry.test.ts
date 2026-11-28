@@ -36,6 +36,7 @@ function reader(): MarketplaceChainReader {
         notConfirmed: "0", refundedAmount: "0", transactions: "0", safeBlock: "1",
       },
     })),
+    getRegistrationAuthority: vi.fn(),
     readRecovered: vi.fn(async () => "1"),
     getAgentUri: vi.fn(async () => "https://agent.example/agent.json"),
   };

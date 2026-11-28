@@ -67,6 +67,7 @@ const marketplace = {
   resolveWallet: async () => ({ agentId: PROVIDER, found: true }),
   listProviders: async () => ({}),
   getService: async () => { throw new Error("not used"); },
+  getRegistrationAuthority: async () => { throw new Error("not used"); },
   getProvider: async (agentId: bigint) => ({
     agentId: agentId.toString(), active: providerActive.value, identity: { ...identity },
   }),

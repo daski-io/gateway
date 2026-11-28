@@ -41,6 +41,14 @@ export interface MarketplaceChainReader {
   getAgentUri(agentId: bigint): Promise<string>;
   getService(serviceId: Hex): Promise<MarketplaceServiceRecord>;
   /**
+   * The registry facts a registration's refresh checks, observed live at one
+   * block of the configured finality tag: the provider's active flag, owner
+   * and agent wallet, and the service's row. One block read and one
+   * multicall; no reputation statistics, service list or registration file.
+   * An unknown provider, agent or service is a MarketplaceNotFoundError.
+   */
+  getRegistrationAuthority(agentId: bigint, serviceId: Hex): Promise<MarketplaceRegistrationAuthority>;
+  /**
    * How many of the provider's or service's Failed orders were later
    * recovered, at `safeBlock`; null when that block's reputation contract
    * does not record recoveries or the read fails. Never rejects.
@@ -48,7 +56,8 @@ export interface MarketplaceChainReader {
   readRecovered(figure: RecoveredFigure, safeBlock: bigint): Promise<string | null>;
 }
 
-export interface MarketplaceServiceRecord {
+/** A service's registry row, without its reputation statistics. */
+export interface MarketplaceServiceRow {
   providerAgentId: string;
   serviceId: Hex;
   serviceSlug: string;
@@ -57,7 +66,21 @@ export interface MarketplaceServiceRecord {
   serviceWallet: Address;
   createdAt: string;
   active: boolean;
+}
+
+export interface MarketplaceServiceRecord extends MarketplaceServiceRow {
   standardReputation: ReturnType<typeof serviceStats> & { safeBlock: string };
+}
+
+export interface MarketplaceRegistrationAuthority {
+  /** The block of the configured finality tag every fact was read at. */
+  blockNumber: string;
+  provider: {
+    agentId: string;
+    active: boolean;
+    identity: { owner: Address; agentWallet: Address };
+  };
+  service: MarketplaceServiceRow;
 }
 
 export type RecoveredFigure =
@@ -136,6 +159,47 @@ async function notFoundOnRevert<Result>(
     if (isContractRevert(error)) throw new MarketplaceNotFoundError(kind, id, { cause: error });
     throw error;
   }
+}
+
+/** One multicall result: its value, not-found for a revert, or the failure. */
+function settled<Result>(
+  kind: MarketplaceNotFoundKind,
+  id: string,
+  result: { status: "success"; result: Result } | { status: "failure"; error: Error },
+): Result {
+  if (result.status === "success") return result.result;
+  if (isContractRevert(result.error)) {
+    throw new MarketplaceNotFoundError(kind, id, { cause: result.error });
+  }
+  throw result.error;
+}
+
+function serviceRow(
+  serviceId: Hex,
+  service: {
+    providerAgentId: bigint;
+    serviceId: Hex;
+    serviceSlug: string;
+    version: string;
+    serviceURI: string;
+    serviceWallet: Address;
+    createdAt: bigint;
+    active: boolean;
+  },
+): MarketplaceServiceRow {
+  // A registry that answers an unknown id with an empty row instead of a
+  // revert still means the service does not exist.
+  if (service.serviceId === zeroHash) throw new MarketplaceNotFoundError("service", serviceId);
+  return {
+    providerAgentId: service.providerAgentId.toString(),
+    serviceId: service.serviceId,
+    serviceSlug: service.serviceSlug,
+    version: service.version,
+    serviceUri: service.serviceURI,
+    serviceWallet: service.serviceWallet,
+    createdAt: service.createdAt.toString(),
+    active: service.active,
+  };
 }
 
 function identity(value: readonly [Address, Address, string]) {
@@ -383,19 +447,79 @@ export class ViemMarketplaceChainReader implements MarketplaceChainReader {
           blockNumber: safeBlock.number,
         }),
       ]);
-      // A registry that answers an unknown id with an empty row instead of a
-      // revert still means the service does not exist.
-      if (service.serviceId === zeroHash) throw new MarketplaceNotFoundError("service", serviceId);
       return {
-        providerAgentId: service.providerAgentId.toString(),
-        serviceId: service.serviceId,
-        serviceSlug: service.serviceSlug,
-        version: service.version,
-        serviceUri: service.serviceURI,
-        serviceWallet: service.serviceWallet,
-        createdAt: service.createdAt.toString(),
-        active: service.active,
+        ...serviceRow(serviceId, service),
         standardReputation: { ...serviceStats(reputation), safeBlock: safeBlock.number.toString() },
+      };
+    });
+  }
+
+  // The catalog refresh reads every active registration every 240 seconds
+  // and checks only these facts. getProvider and getService serve public
+  // views too, so together they read 13 times: both finality blocks twice,
+  // the reputation statistics, the provider's service list and its
+  // registration file. Here one block read pins one Multicall3 call (one
+  // eth_call, however many calls it carries) to the same block.
+  async getRegistrationAuthority(
+    agentId: bigint,
+    serviceId: Hex,
+  ): Promise<MarketplaceRegistrationAuthority> {
+    return this.observe("getRegistrationAuthority", async ({ client }) => {
+      const blockNumber = (await client.getBlock({ blockTag: this.finalityTag })).number;
+      const results = await client.multicall({
+        contracts: [
+          {
+            address: this.addresses.serviceRegistry,
+            abi: serviceRegistryAbi,
+            functionName: "getService",
+            args: [serviceId],
+          },
+          {
+            address: this.addresses.providerRegistry,
+            abi: providerRegistryAbi,
+            functionName: "getProvider",
+            args: [agentId],
+          },
+          {
+            address: this.addresses.identityRegistry,
+            abi: identityRegistryAbi,
+            functionName: "ownerOf",
+            args: [agentId],
+          },
+          {
+            address: this.addresses.identityRegistry,
+            abi: identityRegistryAbi,
+            functionName: "getAgentWallet",
+            args: [agentId],
+          },
+        ] as const,
+        allowFailure: true,
+        // One eth_call whatever the calldata size.
+        batchSize: 0,
+        blockNumber,
+      });
+      // A request that failed as a whole reports its one error for every
+      // call: that is the endpoint's failure, never an answer about an id.
+      const [first] = results;
+      if (results.every((result) => result.status === "failure" && result.error === first.error)) {
+        throw first.error;
+      }
+      // Each call reverts on its own for an unknown id, as the single reads
+      // do; the service's verdict comes first, then the provider registry's.
+      const [service, provider, owner, agentWallet] = results;
+      const row = serviceRow(serviceId, settled("service", serviceId, service));
+      const registration = settled("provider", agentId.toString(), provider);
+      return {
+        blockNumber: blockNumber.toString(),
+        provider: {
+          agentId: registration.agentId.toString(),
+          active: registration.isActive,
+          identity: {
+            owner: settled("agent", agentId.toString(), owner),
+            agentWallet: settled("agent", agentId.toString(), agentWallet),
+          },
+        },
+        service: row,
       };
     });
   }

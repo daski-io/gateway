@@ -45,6 +45,7 @@ function reader(providerAgentId = "8327"): MarketplaceChainReader {
     listProviders: vi.fn(),
     getProvider: vi.fn(),
     getService: vi.fn(async () => serviceRecord(providerAgentId)),
+    getRegistrationAuthority: vi.fn(),
     readRecovered: vi.fn(),
     getAgentUri: vi.fn(),
   };

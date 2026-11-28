@@ -25,6 +25,9 @@ function marketplace(
     getService: async () => {
       throw new Error("not used");
     },
+    getRegistrationAuthority: async () => {
+      throw new Error("not used");
+    },
     getProvider: async () => ({
       agentId: providerAgentId,
       active: true,

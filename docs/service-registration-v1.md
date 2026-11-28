@@ -192,6 +192,9 @@ finality and reloads the card every 240 seconds by default. Presentation may use
 a last-known-good card for up to 24 hours. New commerce requires successful
 authority and card validation within five minutes. Registration, activation,
 and refresh use live registry reads; RPC failures do not renew freshness.
+A refresh reads one block of the configured finality tag and, pinned to it,
+one Multicall3 call: the provider's active flag, owner and agent wallet, and
+the service's row. It reads no reputation statistics.
 Contract, authority, payee, URI, or rail-policy drift
 fails closed and requires a new signed revision. Existing orders remain bound
 to their immutable historical listing snapshots.
