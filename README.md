@@ -105,8 +105,17 @@ steady-state prompt is `Use Daski to [your task]`.
   `outcomeSchemaVersion: 1`. Consumers must ignore additive fields; removals,
   renamed fields, type changes, and semantic changes require a new schema
   version. The reputation projection behind it is refreshed in the
-  background (`CHAIN_PROJECTION_REFRESH_MS`, 60 seconds by default) and after
-  every finalized reputation write, so requests never wait on the chain.
+  background (`CHAIN_PROJECTION_REFRESH_MS`, 90 seconds by default) and at
+  once after every finalized reputation write, so requests never wait on the
+  chain. Every record is read at startup and once a day; in between, each
+  refresh asks for the ReputationStorage events since the last processed
+  block at `CHAIN_FINALITY_TAG` (re-reading a 32-block margin below it) and
+  re-reads only the orders those events name, and makes no log query when
+  that tag's head has not moved. Buyer names, which come from AgentIndex and
+  the identity registry, are resolved again for the orders an event names and
+  for every buyer hourly. An RPC endpoint that refuses `eth_getLogs`, or a
+  range limit splitting cannot meet, makes that refresh read every record
+  instead; the daily read logs any change the event cursor missed.
   Responses carry `Cache-Control: public, max-age=30,
   stale-while-revalidate=300`, an `ETag`, and `DASKI-PROJECTION-REFRESHED-AT`.
   Each outcome's `providerReputation` and `serviceReputation` carry the
@@ -476,9 +485,9 @@ core groups are:
   route group does not stop checkout or refresh of existing registrations.
   Refresh runs every 240 seconds by default; use per-service operator visibility
   to stop discovery and new commerce for a service.
-- Public projection: `CHAIN_PROJECTION_REFRESH_MS` sets how often the public
-  reputation projection behind the chain document and the activity endpoint
-  is refreshed in the background.
+- Public projection: `CHAIN_PROJECTION_REFRESH_MS` (90000) sets how often the
+  public reputation projection behind the chain document and the activity
+  endpoint is refreshed in the background from ReputationStorage events.
 - Process memory: a serving gateway logs one `process memory` line every
   `MEMORY_REPORT_INTERVAL_MS` (300000, five minutes; `0` turns it off) with
   `rssMb`, `heapUsedMb`, `heapTotalMb`, `externalMb`, `arrayBuffersMb` and
