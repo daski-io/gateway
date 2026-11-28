@@ -58,6 +58,17 @@ describe("standard rail environment contract", () => {
     expect(config.splitterCreationCodeHash).toBe(creationCodeHash);
   });
 
+  it("checks dependencies hourly by default, apart from the five-minute readiness work", () => {
+    const config = loadStandardRailConfig(standardEnv());
+    expect(config.readinessIntervalMs).toBe(300_000);
+    expect(config.dependencyCheckIntervalMs).toBe(3_600_000);
+    const tuned = loadStandardRailConfig({ ...standardEnv(), STANDARD_RAIL_DEPENDENCY_CHECK_INTERVAL_MS: "600000" });
+    expect(tuned.dependencyCheckIntervalMs).toBe(600_000);
+    expect(tuned.readinessIntervalMs).toBe(300_000);
+    expect(() => loadStandardRailConfig({ ...standardEnv(), STANDARD_RAIL_DEPENDENCY_CHECK_INTERVAL_MS: "0" }))
+      .toThrow("STANDARD_RAIL_DEPENDENCY_CHECK_INTERVAL_MS must be a positive integer");
+  });
+
   it("loads the first-class dynamic listing deployment policy", () => {
     const config = loadStandardRailConfig(standardEnv());
 
