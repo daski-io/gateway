@@ -2,7 +2,7 @@ import { getAddress, keccak256, toBytes, type Address, type Hex } from "viem";
 import type { Config } from "../config.js";
 import type { Pool } from "../db/pool.js";
 import type { MarketplaceChainReader } from "../marketplace/reader.js";
-import { POST_DEPOSIT_STATES } from "../standardRail/assetEligibility.js";
+import { isPaidOwnerOrder } from "../standardRail/assetEligibility.js";
 import { canonicalHash } from "../standardRail/canonical.js";
 import type { StandardRailConfig } from "../standardRail/config.js";
 import type { SignedEnvelope } from "../standardRail/types.js";
@@ -187,9 +187,9 @@ export class OwnerSwapService {
       provider_agent_id: string;
       order_key: Buffer;
       state: string;
-      authorization_key: Buffer | null;
+      deposit_evidence_hash: Buffer | null;
     }>(
-      "SELECT provider_agent_id,order_key,state,authorization_key FROM standard_orders WHERE order_id=$1",
+      "SELECT provider_agent_id,order_key,state,deposit_evidence_hash FROM standard_orders WHERE order_id=$1",
       [payload.orderId],
     );
     const row = order.rows[0];
@@ -200,10 +200,11 @@ export class OwnerSwapService {
     if (`0x${row.order_key.toString("hex")}` !== payload.orderKey) {
       throw new RegistrationError(409, "ORDER_KEY_MISMATCH", "The order key does not match the stored order.");
     }
-    // Only an order whose deposit was claimed and reached a post-deposit
-    // state can have created an asset: an unpaid draft anchors nothing, and
-    // an anchored draft would otherwise outlive the draft purge.
-    if (!row.authorization_key || !(POST_DEPOSIT_STATES as readonly string[]).includes(row.state)) {
+    // Only a paid order can have created an asset: a post-deposit state with
+    // deposit evidence. An unpaid draft or a claimed authorization that never
+    // settled anchors nothing, and an anchored draft would otherwise outlive
+    // the draft purge.
+    if (!isPaidOwnerOrder(row)) {
       throw new RegistrationError(
         409,
         "ORDER_NOT_ANCHORABLE",

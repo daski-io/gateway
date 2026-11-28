@@ -391,9 +391,10 @@ async function seedOwnership(pool: Pool): Promise<void> {
   await pool.query(`INSERT INTO standard_orders
     (order_id,order_key,order_handle,handle_hash,state,provider_agent_id,outcome_id,binding_profile,
     listing_manifest_hash,provider_offer_hash,canonical_listing,quote_hash,canonical_quote,
-    canonical_request_hash,canonical_request,order_nonce,intent_id,payer,gross_amount,rail_epoch,listing_epoch,expires_at)
+    canonical_request_hash,canonical_request,order_nonce,intent_id,payer,gross_amount,rail_epoch,listing_epoch,expires_at,
+    deposit_evidence_hash)
     VALUES($1,$2,$1,$2,'FULFILLED',$3,'outcome','recipe-bound-v2',$4,$2,'{}',$2,'{}',$2,'{}',$2,$5,$6,1000000,1,1,
-      now()-interval '1 day')`,
+      now()-interval '1 day',$2)`,
   ["owned-note-order", filled(41), MANAGED, bytes(syntheticHash("managed listing")), `int_${randomUUID()}`,
     payer.address]);
 }
