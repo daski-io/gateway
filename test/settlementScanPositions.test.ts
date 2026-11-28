@@ -18,22 +18,35 @@ const listing = {
   commitment: { payload: { canonicalToken: token } },
 } as unknown as StandardListing;
 
-type LogRange = { fromBlock: bigint; toBlock: bigint; args: { nonce: string } };
-type Log = { transactionHash: string | null };
+type EventName = "AuthorizationUsed" | "AuthorizationCanceled";
+type LogRange = { fromBlock: bigint; toBlock: bigint; event: { name: EventName }; args: { nonce: string } };
+type Log = { blockNumber: bigint; transactionHash: string | null };
+interface ChainEvent { name: EventName; nonce: string; blockNumber: bigint; transactionHash: string | null }
 
-/** One chain: its heads, the authorization's state and the logs any range returns. */
+/**
+ * One chain: its heads, the authorization's state and its events. A log
+ * query returns exactly the events of its name and nonce inside its range,
+ * so a scan finds an event only if its range covers the event's block.
+ */
 function harness() {
   const chain = {
     head: 25_100n,
     finalized: 25_000n,
     used: true,
-    logs: (_range: LogRange): Log[] => [],
+    failing: false,
+    events: [] as ChainEvent[],
   };
   const client = {
     getBlockNumber: vi.fn(async () => chain.head),
     getBlock: vi.fn(async () => ({ number: chain.finalized, hash: blockHash, timestamp: 1_000n })),
     readContract: vi.fn(async () => chain.used),
-    getLogs: vi.fn(async (range: LogRange): Promise<Log[]> => chain.logs(range)),
+    getLogs: vi.fn(async (range: LogRange): Promise<Log[]> => {
+      if (chain.failing) throw new Error("endpoint failed");
+      return chain.events
+        .filter((event) => event.name === range.event.name && event.nonce === range.args.nonce &&
+          event.blockNumber >= range.fromBlock && event.blockNumber <= range.toBlock)
+        .map(({ blockNumber, transactionHash }) => ({ blockNumber, transactionHash }));
+    }),
   };
   const evidence = Object.assign(Object.create(StandardChainEvidence.prototype), {
     logScans: new LogScanPositions(),
@@ -46,7 +59,11 @@ function harness() {
     client.getLogs.mockClear();
     return seen;
   };
-  return { evidence, client, chain, ranges };
+  const used = (blockNumber: bigint, transactionHash: string = settlement) =>
+    chain.events.push({ name: "AuthorizationUsed", nonce, blockNumber, transactionHash });
+  const canceled = (blockNumber: bigint) =>
+    chain.events.push({ name: "AuthorizationCanceled", nonce, blockNumber, transactionHash: cancellation });
+  return { evidence, client, chain, ranges, used, canceled };
 }
 
 const find = (evidence: StandardChainEvidence, forNonce: `0x${string}` = nonce) =>
@@ -75,7 +92,7 @@ describe("the settlement search of a cancelled authorization", () => {
     await find(h.evidence);
     h.ranges();
     h.chain.head = 25_120n;
-    h.chain.logs = (range) => range.toBlock >= 25_110n ? [{ transactionHash: settlement }] : [];
+    h.used(25_110n);
     expect(await find(h.evidence)).toBe(settlement);
     expect(h.ranges()).toEqual([[25_101n - LOG_SCAN_OVERLAP_BLOCKS, 25_120n]]);
     // A found settlement records nothing: the next visit reads the same blocks.
@@ -84,11 +101,39 @@ describe("the settlement search of a cancelled authorization", () => {
     expect(h.ranges()).toEqual([[25_101n - LOG_SCAN_OVERLAP_BLOCKS, 25_125n]]);
   });
 
+  it("finds a settlement that appears 50 blocks below the last clean scan, inside the overlap", async () => {
+    const h = harness();
+    expect(await find(h.evidence)).toBeNull();
+    // A reorg, or an endpoint whose log index trailed its head, shows an
+    // event below the block the first scan found nothing at or below.
+    h.used(25_100n - 50n);
+    h.chain.head = 25_115n;
+    expect(await find(h.evidence)).toBe(settlement);
+  });
+
+  it("misses one that appears 200 blocks below the last clean scan, past the overlap (the bound)", async () => {
+    const h = harness();
+    expect(await find(h.evidence)).toBeNull();
+    h.used(25_100n - 200n);
+    h.chain.head = 25_115n;
+    // Only a reorg or index lag deeper than LOG_SCAN_OVERLAP_BLOCKS hides it.
+    // The order is not labeled unpaid: its used authorization sends it to
+    // LEGAL_HOLD (or keeps a parked order parked), as a cancellation would.
+    expect(await find(h.evidence)).toBeNull();
+    expect(h.ranges().at(-1)).toEqual([25_101n - LOG_SCAN_OVERLAP_BLOCKS, 25_115n]);
+    // A restart's first visit scans the whole history again and finds it.
+    const restarted = harness();
+    restarted.chain.events = h.chain.events;
+    restarted.chain.head = 25_115n;
+    expect(await find(restarted.evidence)).toBe(settlement);
+  });
+
   it("still refuses an ambiguous use history in the newer blocks", async () => {
     const h = harness();
     await find(h.evidence);
     h.chain.head = 25_120n;
-    h.chain.logs = () => [{ transactionHash: settlement }, { transactionHash: settlement }];
+    h.used(25_105n);
+    h.used(25_110n);
     await expect(find(h.evidence)).rejects.toThrow("Authorization use history is ambiguous");
   });
 
@@ -107,10 +152,10 @@ describe("the settlement search of a cancelled authorization", () => {
     await find(h.evidence);
     h.ranges();
     h.chain.head = 25_200n;
-    h.chain.logs = () => { throw new Error("endpoint failed"); };
+    h.chain.failing = true;
     await expect(find(h.evidence)).rejects.toThrow("endpoint failed");
     h.ranges();
-    h.chain.logs = () => [];
+    h.chain.failing = false;
     expect(await find(h.evidence)).toBeNull();
     expect(h.ranges()).toEqual([[25_101n - LOG_SCAN_OVERLAP_BLOCKS, 25_200n]]);
   });
@@ -153,11 +198,19 @@ describe("the cancellation search of a parked authorization", () => {
     await unpaid(h.evidence);
     h.ranges();
     h.chain.finalized = 25_030n;
-    h.chain.logs = (range) => range.toBlock >= 25_020n ? [{ transactionHash: cancellation }] : [];
+    h.canceled(25_020n);
     expect(await unpaid(h.evidence)).toMatchObject({
       kind: "finalized-cancellation", transactionHash: cancellation, blockNumber: "25030",
     });
     expect(h.ranges()).toEqual([[25_001n - LOG_SCAN_OVERLAP_BLOCKS, 25_030n]]);
+  });
+
+  it("finds a cancellation that appears 50 blocks below the last clean scan, inside the overlap", async () => {
+    const h = harness();
+    expect(await unpaid(h.evidence)).toBeNull();
+    h.canceled(25_000n - 50n);
+    h.chain.finalized = 25_015n;
+    expect(await unpaid(h.evidence)).toMatchObject({ kind: "finalized-cancellation", transactionHash: cancellation });
   });
 
   it("scans nothing while the authorization is unused at the finality tag", async () => {

@@ -52,6 +52,8 @@ interface Chain {
   serviceRow: "registered" | "empty";
   /** Calls that revert as a registry does for an unknown id. */
   reverts: ReadonlySet<string>;
+  /** Calls that fail with no revert data, as a node fault or a missing contract does. */
+  empty?: ReadonlySet<string>;
 }
 
 function block(number: bigint) {
@@ -105,6 +107,7 @@ function answer(chain: Chain) {
       const calls = (args as unknown as [readonly { callData: Hex }[]])[0];
       return { result: encodeFunctionResult({ abi: multicall3Abi, functionName: "aggregate3", result: calls.map(({ callData }) => {
         const { functionName } = decodeFunctionData({ abi, data: callData });
+        if (chain.empty?.has(functionName)) return { success: false, returnData: "0x" as Hex };
         return chain.reverts.has(functionName)
           ? { success: false, returnData: revert("not registered") }
           : { success: true, returnData: result(functionName, chain) };
@@ -215,6 +218,33 @@ describe("the registration authority read", () => {
     expect(warn).toHaveBeenCalledWith("marketplace RPC fallback selected", expect.objectContaining({
       operation: "marketplace.getRegistrationAuthority",
     }));
+  });
+
+  it.each(["getService", "getProvider", "ownerOf", "getAgentWallet"])(
+    "moves to the fallback, not to not-found, when %s fails without revert data in a batch that otherwise answers",
+    async (call) => {
+      const fetchFn = stubRpcFetch((request) => request.url === PRIMARY
+        ? answer({ ...live, empty: new Set([call]) })(request)
+        : answer(live)(request));
+      vi.stubGlobal("fetch", fetchFn);
+      await expect(reader("safe").getRegistrationAuthority(7n, SERVICE_ID)).resolves.toMatchObject({
+        provider: { agentId: "7", active: true, identity: { owner: OWNER, agentWallet: WALLET } },
+        service: { serviceId: SERVICE_ID, active: true },
+      });
+      expect(fetchFn.calls.map(({ url, method }) => [url, method])).toEqual([
+        [PRIMARY, "eth_getBlockByNumber"], [PRIMARY, "eth_call"],
+        [FALLBACK, "eth_getBlockByNumber"], [FALLBACK, "eth_call"],
+      ]);
+    });
+
+  it("fails as an outage, never not-found, when every endpoint's batch carries a call without revert data", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("fetch", stubRpcFetch(answer({ ...live, empty: new Set(["getProvider"]) })));
+    const pending = reader("safe").getRegistrationAuthority(7n, SERVICE_ID).catch((error: unknown) => error);
+    await vi.runAllTimersAsync();
+    const failure = await pending;
+    expect(failure).toBeInstanceOf(Error);
+    expect(failure).not.toBeInstanceOf(MarketplaceNotFoundError);
   });
 
   it("fails, never answers, when every endpoint fails", async () => {

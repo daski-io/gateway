@@ -382,11 +382,12 @@ export function loadStandardRailConfig(
     leaseSeconds: integer(env, "STANDARD_RAIL_LEASE_SECONDS", DEFAULTS.leaseSeconds),
     recoveryIntervalMs: integer(env, "STANDARD_RAIL_RECOVERY_INTERVAL_MS", DEFAULTS.recoveryIntervalMs),
     readinessIntervalMs: integer(env, "STANDARD_RAIL_READINESS_INTERVAL_MS", DEFAULTS.readinessIntervalMs),
-    dependencyCheckIntervalMs: integer(
+    // Capped at the longest timer delay Node keeps; a longer one fires every millisecond.
+    dependencyCheckIntervalMs: Math.min(integer(
       env,
       "STANDARD_RAIL_DEPENDENCY_CHECK_INTERVAL_MS",
       DEFAULTS.dependencyCheckIntervalMs,
-    ),
+    ), 2_147_483_647),
     chainProjectionRefreshMs: integer(
       env,
       "CHAIN_PROJECTION_REFRESH_MS",
