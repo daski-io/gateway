@@ -17,6 +17,7 @@ import {
 import { createServiceRegistrationRouter } from "../src/serviceRegistration/routes.js";
 import {
   eligibleProvidersForPayer,
+  isPaidOwnerOrder,
   isPayerEligibleForProvider,
 } from "../src/standardRail/assetEligibility.js";
 import { StandardAssetFederation } from "../src/standardRail/assetFederation.js";
@@ -121,22 +122,72 @@ async function insertOrder(
   provider: string,
   key: Hex,
   payer: string | null,
-  options: { state?: string; paid?: boolean } = {},
+  // `paid` records the deposit evidence of a settled payment; `claimed` alone
+  // is an authorization the gateway stored that never settled.
+  options: { state?: string; paid?: boolean; claimed?: boolean } = {},
 ) {
   const { state = "FULFILLED", paid = true } = options;
+  const claimed = options.claimed ?? paid;
   await pool.query(
     `INSERT INTO standard_orders (
        order_id,order_key,order_handle,handle_hash,state,provider_agent_id,outcome_id,binding_profile,
        listing_manifest_hash,provider_offer_hash,canonical_listing,quote_hash,canonical_quote,
        canonical_request_hash,canonical_request,order_nonce,intent_id,gross_amount,rail_epoch,
-       listing_epoch,expires_at,payer,authorization_key)
+       listing_epoch,expires_at,payer,authorization_key,deposit_evidence_hash)
      VALUES ($1,$2,$3,$4,$10,$5,'register-domain','recipe-bound-v2',$6,$6,'{}',$6,'{}',
-       $6,'{}',$7,$8,5000000,1,1,now()+interval '1 day',$9,$11)`,
+       $6,'{}',$7,$8,5000000,1,1,now()+interval '1 day',$9,$11,$12)`,
     [id, Buffer.from(key.slice(2), "hex"), `handle-${id}`, Buffer.from(keccak256(toBytes(`h-${id}`)).slice(2), "hex"),
       provider, Buffer.alloc(32, 2), Buffer.from(keccak256(toBytes(`n-${id}`)).slice(2), "hex"),
       `int_${id.slice(4)}`, payer, state,
-      paid ? Buffer.from(keccak256(toBytes(`a-${id}`)).slice(2), "hex") : null],
+      claimed ? Buffer.from(keccak256(toBytes(`a-${id}`)).slice(2), "hex") : null,
+      paid ? Buffer.from(keccak256(toBytes(`d-${id}`)).slice(2), "hex") : null],
   );
+}
+
+function walletRailConfig(): StandardRailConfig {
+  return {
+    ...railConfig,
+    encryptionKey: Buffer.alloc(32, 7),
+    gatewayAudience: PUBLIC_URL,
+    dispatchTimeoutMs: 5_000,
+    manifest: { servicingAdmissions: [], actionCatalogs: [], providerControlProfiles: [] },
+    abuse: {
+      walletChallengesOutstandingPerClient: 100, walletChallengesOutstandingGlobal: 1_000,
+      assetListsPerPayerPerMinute: 100, protectedReadsPerPayerPerMinute: 100,
+      assetStateChangesPerPayerPerMinute: 100, federationMaxProviders: 10,
+      federationPerProviderConcurrency: 2, federationGlobalConcurrency: 4,
+      federationPerProviderPerMinute: 100, federationGlobalPerMinute: 100,
+    },
+  } as unknown as StandardRailConfig;
+}
+
+/** Lists the providers asset federation queries for `owner`, signed as an honest client. */
+async function federatedProviders(owner: ReturnType<typeof privateKeyToAccount>): Promise<string[]> {
+  const walletConfig = walletRailConfig();
+  const store = new StandardWalletStore(pool, walletConfig, baseSepolia.id);
+  const federation = new StandardAssetFederation(
+    pool, walletConfig, baseSepolia.id, store, async () => new Response(null, { status: 503 }),
+  );
+  const request = { providerAgentId: null, limit: 25, cursor: null };
+  const challenge = await store.issue({
+    action: "list-assets", payer: owner.address, request,
+    absoluteResourceUri: `${PUBLIC_URL}/wallet/assets`, clientKey: "203.0.113.7",
+  });
+  const signature = await owner.signTypedData({
+    ...challenge.signRequest,
+    message: {
+      ...challenge.message,
+      providerAgentId: BigInt(challenge.message.providerAgentId),
+      actionCatalogEpoch: BigInt(challenge.message.actionCatalogEpoch),
+      issuedAt: BigInt(challenge.message.issuedAt),
+      validBefore: BigInt(challenge.message.validBefore),
+    },
+  });
+  const listed = await federation.listAssets({
+    payer: owner.address, providerAgentId: null, limit: 25, cursor: null,
+    authorization: { message: challenge.message, signature } as never,
+  });
+  return listed.providers.map((item) => String(item.providerAgentId));
 }
 
 async function rowDigests(): Promise<Record<string, string[]>> {
@@ -226,44 +277,7 @@ describe("POST /v1/owner-swaps", () => {
     expect(await eligibleProvidersForPayer(pool, newPayer, null, 10)).toEqual([PROVIDER]);
     expect(await eligibleProvidersForPayer(pool, newPayer, OTHER_PROVIDER, 10)).toEqual([]);
     // The federation site uses the same union: the swapped provider is queried.
-    const walletConfig = {
-      ...railConfig,
-      encryptionKey: Buffer.alloc(32, 7),
-      gatewayAudience: PUBLIC_URL,
-      dispatchTimeoutMs: 5_000,
-      manifest: { servicingAdmissions: [], actionCatalogs: [], providerControlProfiles: [] },
-      abuse: {
-        walletChallengesOutstandingPerClient: 100, walletChallengesOutstandingGlobal: 1_000,
-        assetListsPerPayerPerMinute: 100, protectedReadsPerPayerPerMinute: 100,
-        assetStateChangesPerPayerPerMinute: 100, federationMaxProviders: 10,
-        federationPerProviderConcurrency: 2, federationGlobalConcurrency: 4,
-        federationPerProviderPerMinute: 100, federationGlobalPerMinute: 100,
-      },
-    } as unknown as StandardRailConfig;
-    const store = new StandardWalletStore(pool, walletConfig, baseSepolia.id);
-    const federation = new StandardAssetFederation(
-      pool, walletConfig, baseSepolia.id, store, async () => new Response(null, { status: 503 }),
-    );
-    const request = { providerAgentId: null, limit: 25, cursor: null };
-    const challenge = await store.issue({
-      action: "list-assets", payer: newOwner.address, request,
-      absoluteResourceUri: `${PUBLIC_URL}/wallet/assets`, clientKey: "203.0.113.7",
-    });
-    const signature = await newOwner.signTypedData({
-      ...challenge.signRequest,
-      message: {
-        ...challenge.message,
-        providerAgentId: BigInt(challenge.message.providerAgentId),
-        actionCatalogEpoch: BigInt(challenge.message.actionCatalogEpoch),
-        issuedAt: BigInt(challenge.message.issuedAt),
-        validBefore: BigInt(challenge.message.validBefore),
-      },
-    });
-    const listed = await federation.listAssets({
-      payer: newOwner.address, providerAgentId: null, limit: 25, cursor: null,
-      authorization: { message: challenge.message, signature } as never,
-    });
-    expect(listed.providers.map((item) => item.providerAgentId)).toEqual([PROVIDER]);
+    expect(await federatedProviders(newOwner)).toEqual([PROVIDER]);
   });
 
   it("requires a fresh envelope from the live provider authority on first acceptance", async () => {
@@ -443,9 +457,79 @@ describe("owner swap authentication and anchoring", () => {
       ownerVersion: 9, orderId: unpaidId, orderKey: keccak256(toBytes(unpaidId)),
     })), { "idempotency-key": "idem-own-v9-0004" });
     expect(unpaid.status).toBe(409);
+    // A claimed authorization that never settled: recovery proved it unpaid
+    // (NOT_SETTLED), or the payer cancelled it on chain and it was held
+    // (LEGAL_HOLD). Both carry the authorization key, neither a deposit.
+    const unsettled = [
+      ["ord_eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee1", "NOT_SETTLED", "idem-own-v9-0005"],
+      ["ord_eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee2", "LEGAL_HOLD", "idem-own-v9-0006"],
+    ] as const;
+    for (const [id, state, idempotencyKey] of unsettled) {
+      await insertOrder(id, PROVIDER, keccak256(toBytes(id)), previousPayer, { state, paid: false, claimed: true });
+      const refused = await post(await envelope(payload({
+        ownerVersion: 9, orderId: id, orderKey: keccak256(toBytes(id)),
+      })), { "idempotency-key": idempotencyKey });
+      expect(refused.status).toBe(409);
+      expect(refused.body).toMatchObject({ error: { code: "ORDER_NOT_ANCHORABLE" } });
+    }
     const rows = await pool.query<{ n: number }>(
       "SELECT count(*)::int AS n FROM standard_provider_owner_swaps WHERE owner_version=9",
     );
     expect(rows.rows[0]!.n).toBe(0);
+  });
+});
+
+describe("paid-order eligibility", () => {
+  const walletOwner = privateKeyToAccount(`0x${"66".repeat(32)}`);
+  const walletPayer = walletOwner.address.toLowerCase() as Hex;
+  const HELD_PROVIDER = "91";
+
+  it("grants no owner reads or actions for a claimed authorization that never settled", async () => {
+    const notSettled = "ord_99999999-9999-4999-8999-999999999991";
+    const cancelledHold = "ord_99999999-9999-4999-8999-999999999992";
+    await insertOrder(notSettled, HELD_PROVIDER, keccak256(toBytes(notSettled)), walletPayer,
+      { state: "NOT_SETTLED", paid: false, claimed: true });
+    await insertOrder(cancelledHold, HELD_PROVIDER, keccak256(toBytes(cancelledHold)), walletPayer,
+      { state: "LEGAL_HOLD", paid: false, claimed: true });
+    expect(await isPayerEligibleForProvider(pool, walletPayer, HELD_PROVIDER)).toBe(false);
+    expect(await eligibleProvidersForPayer(pool, walletPayer, null, 10)).toEqual([]);
+    expect(await eligibleProvidersForPayer(pool, walletPayer, HELD_PROVIDER, 10)).toEqual([]);
+    expect(await federatedProviders(walletOwner)).toEqual([]);
+  });
+
+  it("grants nothing through a swap recorded against an unpaid anchor", async () => {
+    // A row the anchor check refuses today, as one recorded before it would stand.
+    const swapOwner = privateKeyToAccount(`0x${"77".repeat(32)}`);
+    const swapPayer = swapOwner.address.toLowerCase() as Hex;
+    const unpaidAnchor = "ord_99999999-9999-4999-8999-999999999994";
+    await insertOrder(unpaidAnchor, HELD_PROVIDER, keccak256(toBytes(unpaidAnchor)), walletPayer,
+      { state: "NOT_SETTLED", paid: false, claimed: true });
+    await pool.query(
+      `INSERT INTO standard_provider_owner_swaps (provider_agent_id,provider_asset_id,owner_version,order_id,
+         previous_payer,new_payer,content_hash,canonical_envelope,signer)
+       VALUES ($1,$2,1,$3,$4,$5,$6,'{}',$7)`,
+      [HELD_PROVIDER, randomUUID(), unpaidAnchor, walletPayer, swapPayer, Buffer.alloc(32, 5),
+        authority.address.toLowerCase()],
+    );
+    expect(await isPayerEligibleForProvider(pool, swapPayer, HELD_PROVIDER)).toBe(false);
+    expect(await eligibleProvidersForPayer(pool, swapPayer, null, 10)).toEqual([]);
+    expect(await federatedProviders(swapOwner)).toEqual([]);
+  });
+
+  it("anchors only a post-deposit order with deposit evidence", () => {
+    const evidence = Buffer.alloc(32, 1);
+    expect(isPaidOwnerOrder({ state: "FULFILLED", deposit_evidence_hash: evidence })).toBe(true);
+    expect(isPaidOwnerOrder({ state: "LEGAL_HOLD", deposit_evidence_hash: evidence })).toBe(true);
+    expect(isPaidOwnerOrder({ state: "LEGAL_HOLD", deposit_evidence_hash: null })).toBe(false);
+    expect(isPaidOwnerOrder({ state: "FULFILLED", deposit_evidence_hash: null })).toBe(false);
+    expect(isPaidOwnerOrder({ state: "NOT_SETTLED", deposit_evidence_hash: evidence })).toBe(false);
+    expect(isPaidOwnerOrder({ state: "DEPOSIT_FINAL", deposit_evidence_hash: evidence })).toBe(false);
+  });
+
+  it("keeps owner eligibility for a paid order that was later held", async () => {
+    const paidHold = "ord_99999999-9999-4999-8999-999999999993";
+    await insertOrder(paidHold, HELD_PROVIDER, keccak256(toBytes(paidHold)), walletPayer, { state: "LEGAL_HOLD" });
+    expect(await isPayerEligibleForProvider(pool, walletPayer, HELD_PROVIDER)).toBe(true);
+    expect(await federatedProviders(walletOwner)).toEqual([HELD_PROVIDER]);
   });
 });

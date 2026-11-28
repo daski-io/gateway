@@ -136,7 +136,7 @@ export class StandardAssetActions {
       allowExactReplay: true,
     });
     if (walletHash !== presentedWalletHash) throw new Error("wallet authorization denied");
-    // Eligibility: a post-deposit order by this payer with the provider, or a
+    // Eligibility: a paid order by this payer with the provider, or a
     // provider-signed owner swap naming this payer (spec C1; nothing else
     // about the order changes on a swap).
     if (!await isPayerEligibleForProvider(this.pool, payer, args.providerAgentId)) {

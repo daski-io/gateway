@@ -85,8 +85,9 @@ the retry is signed by the recorded authority or the current one.
 
 Checks, all fail closed: exact keys and formats; validity window, audience,
 environment, and chain; the order exists; `order.providerAgentId` equals
-`providerAgentId`; `order.orderKey` equals `orderKey`; the order settled a
-deposit and is in a post-deposit state; `newPayer` passes the sanctions
+`providerAgentId`; `order.orderKey` equals `orderKey`; the order is paid:
+it carries deposit evidence and is in a post-deposit state (`NOT_SETTLED`,
+an order proven unpaid, never qualifies); `newPayer` passes the sanctions
 oracle (an unreadable oracle is 503, retryable).
 
 ## Effect
@@ -95,7 +96,7 @@ One row in `standard_provider_owner_swaps`, keyed by
 `(provider_agent_id, provider_asset_id, owner_version)`, carrying the
 order id, both payers, the content hash, the canonical envelope, the signer,
 and the receipt time. Eligibility for wallet actions and asset federation
-becomes: a post-deposit order by the payer with the provider, OR a swap row
+becomes: a paid order (as above) by the payer with the provider, OR a swap row
 with `new_payer = payer` and `provider_agent_id = providerAgentId`. A
 provider can therefore grant eligibility only for its own assets, anchored
 to one of its own orders.
