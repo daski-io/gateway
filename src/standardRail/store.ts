@@ -519,10 +519,15 @@ export class StandardRailStore {
              ELSE interval '30 seconds' END
            AND NOT (order_id = ANY($2::text[]))
            -- An unconfirmed settlement's visit changes nothing until its
-           -- authorization is final, yet scans the chain: whichever lane
+           -- authorization is final, yet reads the chain: whichever lane
            -- visited it last, it waits 30 seconds for the next visit.
-           -- (A never-visited order has no check time and is due.)
-           AND NOT (state IN ('SETTLE_INVOKED','SETTLEMENT_AMBIGUOUS')
+           -- (A never-visited order has no check time and is due.) A
+           -- rejected, failed or unproven settlement submits nothing: it
+           -- only looks for its deposit and checks deadlines against the
+           -- clock, and a slower visit acts on a passed deadline later but
+           -- never earlier, so it waits the same.
+           AND NOT (state IN ('SETTLE_INVOKED','SETTLEMENT_AMBIGUOUS','VERIFY_REJECTED',
+               'SETTLEMENT_FAILED','EXTERNAL_OR_UNPROVEN_DEPOSIT')
              AND recovery_checked_at IS NOT NULL
              AND recovery_checked_at > now() - interval '30 seconds')
          ORDER BY (state IN ('ATTEMPT_OPENED','VERIFIED')) DESC, recovery_checked_at ASC NULLS FIRST, updated_at ASC
