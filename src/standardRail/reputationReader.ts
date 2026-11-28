@@ -124,7 +124,8 @@ class WalkRequired extends Error {
 // query. Every record is walked at startup, once a day, and whenever the log
 // query fails, so an endpoint without eth_getLogs (or with a range limit that
 // splitting cannot meet) still keeps the projection current. Daski's own
-// writes call invalidate(), which refreshes at once.
+// writes call invalidate() with their block, which refreshes at once and then
+// every 10 seconds until the tag head reaches that block.
 const DEFAULT_REFRESH_MILLISECONDS = 90_000;
 /** A walk of every record that also reconciles the event-built projection. */
 const FULL_WALK_INTERVAL_MS = 24 * 60 * 60_000;
@@ -134,6 +135,16 @@ const FULL_WALK_INTERVAL_MS = 24 * 60 * 60_000;
  * the buyers of orders an event names at once.
  */
 const BUYER_REFRESH_INTERVAL_MS = 60 * 60_000;
+/**
+ * A registration whose log the cursor missed leaves the record count above
+ * the projection's: a log pass reads the count at least this often (with the
+ * orders it re-reads, or on its own) and walks when it differs.
+ */
+const COUNT_CHECK_INTERVAL_MS = 60 * 60_000;
+/** After Daski's own write, refresh this often until the tag head reaches its block... */
+const CATCH_UP_INTERVAL_MS = 10_000;
+/** ...for at most this long after the write; the ordinary cadence continues after it. */
+const CATCH_UP_LIMIT_MS = 5 * 60_000;
 /** Blocks below the cursor that each log query reads again (about a minute on Base). */
 const REORG_MARGIN_BLOCKS = 32n;
 /** A cursor further behind than one log window is replaced by a walk. */
@@ -221,6 +232,12 @@ export class DirectReputationReader {
   private buyers = new Map<string, BuyerIdentity>();
   private buyersAt = 0;
   private buyersDue = false;
+  /** Time the record count was last compared with the projection. */
+  private countCheckedAt = 0;
+  /** The highest block of a Daski write the projection has not reached yet. */
+  private awaitedBlock: bigint | null = null;
+  private awaitedUntil = 0;
+  private catchUpTimer: NodeJS.Timeout | null = null;
 
   constructor(
     private readonly config: StandardRailConfig,
@@ -268,6 +285,9 @@ export class DirectReputationReader {
   start(): void {
     if (this.timer) return;
     this.timer = setInterval(() => {
+      // A refresh that a request or a write started less than half an
+      // interval ago stands in for this one, so the two never run back to back.
+      if (Date.now() - this.syncedAt < this.refreshIntervalMs / 2) return;
       this.chainDue = true;
       if (this.lastOutcomes) this.refreshInBackground(this.lastOutcomes);
     }, this.refreshIntervalMs);
@@ -277,13 +297,41 @@ export class DirectReputationReader {
   stop(): void {
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
+    if (this.catchUpTimer) clearTimeout(this.catchUpTimer);
+    this.catchUpTimer = null;
+    this.awaitedBlock = null;
   }
 
-  /** A new on-chain write landed: keep serving the snapshot and refresh it now. */
-  invalidate(): void {
+  /**
+   * A new on-chain write landed (in `blockNumber`, when known): keep serving
+   * the snapshot and refresh it now. Until the projection reaches that block,
+   * a refresh follows every 10 seconds for at most 5 minutes; one whose tag
+   * head has not moved costs a single block read.
+   */
+  invalidate(blockNumber?: bigint): void {
+    if (blockNumber !== undefined && !(this.projection && this.projection.block >= blockNumber)) {
+      if (this.awaitedBlock === null || blockNumber > this.awaitedBlock) this.awaitedBlock = blockNumber;
+      this.awaitedUntil = Date.now() + CATCH_UP_LIMIT_MS;
+    }
     if (this.snapshot) this.snapshot.stale = true;
     this.invalidated = true;
     if (this.lastOutcomes) this.refreshInBackground(this.lastOutcomes);
+  }
+
+  // After each refresh, while a write's block is still above the projection
+  // and its time limit has not passed, the next refresh is 10 seconds away.
+  private scheduleCatchUp(): void {
+    if (this.awaitedBlock === null || this.catchUpTimer) return;
+    if ((this.projection && this.projection.block >= this.awaitedBlock) || Date.now() >= this.awaitedUntil) {
+      this.awaitedBlock = null;
+      return;
+    }
+    this.catchUpTimer = setTimeout(() => {
+      this.catchUpTimer = null;
+      this.invalidated = true;
+      if (this.lastOutcomes) this.refreshInBackground(this.lastOutcomes);
+    }, CATCH_UP_INTERVAL_MS);
+    this.catchUpTimer.unref();
   }
 
   async forOutcomes(outcomes: readonly OutcomeDescriptor[]): Promise<ReputationSnapshot> {
@@ -365,6 +413,7 @@ export class DirectReputationReader {
       })
       .finally(() => {
         if (this.syncing === promise) this.syncing = null;
+        this.scheduleCatchUp();
       });
     this.syncing = promise;
     return promise;
@@ -379,7 +428,10 @@ export class DirectReputationReader {
       projection = await this.reconcile(previous && !previous.versionUnread ? previous : null);
     } else {
       try {
-        ({ projection, touched } = await this.follow(previous));
+        const countDue = Date.now() - this.countCheckedAt >= COUNT_CHECK_INTERVAL_MS;
+        let countChecked: boolean;
+        ({ projection, touched, countChecked } = await this.follow(previous, countDue));
+        if (countChecked) this.countCheckedAt = Date.now();
         if (this.followFailing) {
           this.followFailing = false;
           logger.info("public reputation log cursor recovered");
@@ -394,7 +446,7 @@ export class DirectReputationReader {
         projection = await this.walk();
       }
     }
-    if (touched === null) this.walkedAt = Date.now();
+    if (touched === null) this.walkedAt = this.countCheckedAt = Date.now();
     await this.refreshBuyers(projection, touched);
     return projection;
   }
@@ -512,11 +564,31 @@ export class DirectReputationReader {
   // One log query from just below the cursor to the tag head, then one
   // multicall at that head for the orders the new logs name (with the record
   // count, which must match). Nothing is read past the head when it has not
-  // moved, and nothing is re-read for a log already applied.
-  private follow(previous: ChainProjection): Promise<{ projection: ChainProjection; touched: string[] }> {
+  // moved, and nothing is re-read for a log already applied. With `checkCount`
+  // a pass that re-reads no order reads the record count on its own.
+  private follow(
+    previous: ChainProjection,
+    checkCount = false,
+  ): Promise<{ projection: ChainProjection; touched: string[]; countChecked: boolean }> {
     return this.observe("follow", async ({ client }) => {
       const head = (await client.getBlock({ blockTag: this.config.finalityTag })).number;
-      if (head <= previous.block) return { projection: previous, touched: [] };
+      const compareCount = async (blockNumber: bigint) => {
+        const count = await client.readContract({
+          address: this.config.reputationContract,
+          abi: reputationStorageAbi,
+          functionName: "getRecordCount",
+          blockNumber,
+        });
+        if (count !== BigInt(previous.keys.length)) {
+          throw new WalkRequired("the record count differs from the projection");
+        }
+      };
+      if (head <= previous.block) {
+        // A head behind the cursor (a lagging fallback) cannot answer for the projection.
+        if (!checkCount || head < previous.block) return { projection: previous, touched: [], countChecked: false };
+        await compareCount(head);
+        return { projection: previous, touched: [], countChecked: true };
+      }
       if (head - previous.block > MAX_FOLLOW_BLOCKS) {
         throw new WalkRequired("the log cursor is more than one log window behind");
       }
@@ -563,7 +635,8 @@ export class DirectReputationReader {
         }
       }
       if (touched.size === 0) {
-        return { projection: { ...previous, block: head, applied }, touched: [] };
+        if (checkCount) await compareCount(head);
+        return { projection: { ...previous, block: head, applied }, touched: [], countChecked: checkCount };
       }
 
       const orderKeys = [...touched];
@@ -619,6 +692,7 @@ export class DirectReputationReader {
           applied,
         },
         touched: orderKeys,
+        countChecked: true,
       };
     });
   }

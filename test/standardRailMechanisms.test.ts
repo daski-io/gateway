@@ -222,4 +222,60 @@ describe("standard rail hardened mechanisms", () => {
     expect(statements.some((sql) => sql.includes("SET state='broadcast',next_attempt_at")))
       .toBe(true);
   });
+
+  it("tells the public projection the block of each finalized reputation write", async () => {
+    const transactionHash = hash("a");
+    const receiptBlockHash = hash("c");
+    let operationSelected = false;
+    const query = vi.fn(async (sql: string, values?: unknown[]) => {
+      if (sql.includes("FROM standard_reputation_operations") && sql.includes("kind=$1")) {
+        if (!operationSelected && values?.[0] === "register") {
+          operationSelected = true;
+          return { rows: [{
+            operation_id: "operation-1", order_id: "order-1", kind: "register",
+            intent_hash: Buffer.from("11".repeat(32), "hex"),
+            canonical_intent: { operation: "register-order" }, attempts: 0,
+          }] };
+        }
+        return { rows: [] };
+      }
+      if (sql.includes("FROM standard_reputation_transactions")) {
+        return { rows: [{
+          transaction_id: "transaction-1", nonce: "7",
+          encrypted_raw_transaction: Buffer.alloc(1), transaction_hash: transactionHash,
+          state: "broadcast",
+        }] };
+      }
+      return { rows: [], rowCount: 1 };
+    });
+    const pool = {
+      query,
+      connect: async () => ({ query, release: () => undefined }),
+    } as unknown as Pool;
+    const finalized = vi.fn();
+    const worker = new StandardReputationWorker(pool, {
+      signers: localGatewaySigners(privateKey),
+      evidenceRpcUrls: ["https://rpc-a.example"],
+      finalityConfirmations: 12,
+      easAddress: `0x${"4".repeat(40)}`,
+    } as unknown as StandardRailConfig, baseSepolia, undefined, finalized);
+    Object.assign(worker as unknown as { evidenceClients: unknown[] }, {
+      evidenceClients: [{
+        host: "rpc-a.example",
+        client: {
+          getTransactionReceipt: vi.fn(async () => ({
+            status: "success", blockNumber: 120n, blockHash: receiptBlockHash,
+            transactionHash, logs: [],
+          })),
+          getBlockNumber: vi.fn(async () => 200n),
+          getBlock: vi.fn(async () => ({ number: 120n, hash: receiptBlockHash, timestamp: 1n })),
+        },
+      }],
+    });
+
+    await (worker as unknown as { runBatch(): Promise<void> }).runBatch();
+
+    expect(query.mock.calls.some(([sql]) => sql.includes("SET state='final'"))).toBe(true);
+    expect(finalized).toHaveBeenCalledWith(120n);
+  });
 });

@@ -119,7 +119,8 @@ export class StandardReputationWorker {
         chain.id,
         config.signers.sender.address,
       ),
-    private readonly onRecordFinalized: () => void = () => undefined,
+    /** Called with the block of each finalized reputation write. */
+    private readonly onRecordFinalized: (blockNumber: bigint) => void = () => undefined,
     private readonly confirmationState: ConfirmationStateReconciler | null = null,
   ) {
     this.account = config.signers.sender.account;
@@ -403,7 +404,7 @@ export class StandardReputationWorker {
         attestation: operation.kind === "register" ? undefined : await this.readReceiptAttestation(operation, receipt),
       });
       try {
-        this.onRecordFinalized();
+        this.onRecordFinalized(receipt.blockNumber);
       } catch {
         // Cache invalidation must never disturb reconciliation.
       }

@@ -70,6 +70,10 @@ function fakeChain() {
     logBlockCap: null as bigint | null,
     /** Every read of the record count fails. */
     countUnavailable: false,
+    /** The finality tag's head when it lags the newest block (null: the newest block). */
+    safe: null as bigint | null,
+    /** Writes land in the current block instead of mining one each. */
+    sameBlock: false,
   };
   const reads = {
     getBlock: 0,
@@ -116,7 +120,7 @@ function fakeChain() {
   const client = {
     getBlock: vi.fn(async () => {
       reads.getBlock++;
-      return { number: state.head };
+      return { number: state.safe ?? state.head };
     }),
     getLogs: vi.fn(async ({ fromBlock, toBlock }: { fromBlock: bigint; toBlock: bigint }) => {
       reads.getLogs.push({ fromBlock, toBlock });
@@ -150,22 +154,33 @@ function fakeChain() {
     }),
   };
   const land = (eventName: string, orderKey: Hex, silent = false) => {
-    state.head += 1n;
+    if (!state.sameBlock) state.head += 1n;
     if (!silent) {
-      state.logs.push({ eventName, args: { orderKey }, blockNumber: state.head, blockHash: blockHash(state.head), logIndex: 0 });
+      const logIndex = state.logs.filter(({ blockNumber }) => blockNumber === state.head).length;
+      state.logs.push({ eventName, args: { orderKey }, blockNumber: state.head, blockHash: blockHash(state.head), logIndex });
     }
   };
   return {
     state,
     reads,
     client,
-    register(orderKey: Hex, overrides: Partial<Order> = {}) {
+    register(orderKey: Hex, overrides: Partial<Order> = {}, silent = false) {
       state.orders.push({
         orderKey, payer: PAYER_A, grossAmount: 1_000_000n, paidAt: 1_700_000_000n + BigInt(state.orders.length),
         outcome: 0, confirmation: 0, outcomeAttestationDelay: 0n, outcomeRecorded: false,
         reputationEligible: true, refunded: 0n, recoveredAt: 0n, ...overrides,
       });
-      land("StandardOrderRegistered", orderKey);
+      land("StandardOrderRegistered", orderKey, silent);
+    },
+    /** Every write `writes` makes lands in one new block, its logs in order. */
+    oneBlock(writes: () => void) {
+      state.head += 1n;
+      state.sameBlock = true;
+      try { writes(); } finally { state.sameBlock = false; }
+    },
+    /** A reorg replaced `block`: its logs now carry another hash. */
+    replaceBlock(block: bigint) {
+      for (const log of state.logs) if (log.blockNumber === block) log.blockHash = key("fb");
     },
     outcome(orderKey: Hex, outcome: number, delay: bigint, silent = false) {
       Object.assign(order(orderKey), { outcome, outcomeRecorded: true, outcomeAttestationDelay: delay });
@@ -238,7 +253,9 @@ async function refresh(reader: DirectReputationReader) {
   return reader.forOutcomes(OUTCOMES);
 }
 
-const walked = (reads: ReturnType<FakeChain["take"]>) => reads.readContract.includes("getRecordCount");
+/** Whether every record was read: only a walk reads `recordKeys`. */
+const walked = (reads: ReturnType<FakeChain["take"]>) =>
+  reads.multicalls.some(({ functionNames }) => functionNames.includes("recordKeys"));
 const orderReads = (reads: ReturnType<FakeChain["take"]>) =>
   reads.multicalls.flatMap(({ functionNames, args }) =>
     functionNames.flatMap((name, index) => name === "getRecord" ? [args[index]] : []));
@@ -629,5 +646,221 @@ describe("event-driven reputation projection", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+  it("applies several logs of one block in log order, once", async () => {
+    const chain = fakeChain();
+    chain.register(key("a1"));
+    chain.mine(40n);
+    const reader = readerFor(chain.client);
+    await reader.forOutcomes(OUTCOMES);
+    chain.take();
+
+    // Two registrations with the same payment time and two outcomes in one block.
+    chain.oneBlock(() => {
+      chain.register(key("a2"), { paidAt: 1_700_000_000n });
+      chain.register(key("a3"), { paidAt: 1_700_000_000n });
+      chain.outcome(key("a1"), 0, 30n);
+      chain.outcome(key("a2"), 1, 40n);
+    });
+    expect(chain.state.logs.filter(({ blockNumber }) => blockNumber === chain.state.head).map(({ logIndex }) => logIndex))
+      .toEqual([0, 1, 2, 3]);
+    const followed = await refresh(reader);
+    const pass = chain.take();
+    expect(walked(pass)).toBe(false);
+    // One multicall re-reads the three orders (the other resolves their buyer).
+    expect(pass.multicalls.filter(({ functionNames }) => functionNames.includes("getRecord"))).toHaveLength(1);
+    expect(orderReads(pass)).toEqual([key("a2"), key("a3"), key("a1")]);
+    expect(followed.services.get(SERVICE)).toMatchObject({ transactionCount: "3", completedCount: "1", failedCount: "1" });
+
+    // The same block inside the margin of the next pass is not applied again.
+    chain.mine();
+    await refresh(reader);
+    expect(chain.take().multicalls).toEqual([]);
+    // New orders keep the contract's order, so tied payment times present as a walk does.
+    chain.mine();
+    const current = await refresh(reader);
+    expect(current).toEqual(await readerFor(chain.client).forOutcomes(OUTCOMES));
+  });
+
+  it("re-reads an order whose block a reorg replaced inside the margin", async () => {
+    const chain = fakeChain();
+    chain.register(key("a1"));
+    chain.mine(40n);
+    const reader = readerFor(chain.client);
+    await reader.forOutcomes(OUTCOMES);
+    chain.outcome(key("a1"), 0, 30n);
+    const block = chain.state.head;
+    expect((await refresh(reader)).services.get(SERVICE)?.completedCount).toBe("1");
+    chain.take();
+
+    // The block that carried the outcome is replaced by one that records it Failed.
+    chain.replaceBlock(block);
+    chain.state.orders[0]!.outcome = 1;
+    chain.mine();
+    const snapshot = await refresh(reader);
+    const pass = chain.take();
+    expect(walked(pass)).toBe(false);
+    expect(orderReads(pass)).toEqual([key("a1")]);
+    expect(snapshot.services.get(SERVICE)).toMatchObject({ completedCount: "0", failedCount: "1" });
+  });
+
+  it("walks every record when a log names an order the projection does not hold", async () => {
+    const chain = fakeChain();
+    chain.register(key("a1"));
+    chain.mine(40n);
+    const reader = readerFor(chain.client);
+    await reader.forOutcomes(OUTCOMES);
+    chain.take();
+
+    // a2's registration log is missed; its outcome's log is not.
+    chain.register(key("a2"), {}, true);
+    chain.outcome(key("a2"), 0, 10n);
+    const snapshot = await refresh(reader);
+    expect(walked(chain.take())).toBe(true);
+    expect(snapshot.services.get(SERVICE)).toMatchObject({ transactionCount: "2", completedCount: "1" });
+    expect(info).toHaveBeenCalledWith("public reputation projection walks every record", {
+      reason: "a reputation log names an order the projection does not hold",
+    });
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it("walks again after a failed version read until the version answers", async () => {
+    const chain = fakeChain();
+    chain.register(key("a1"));
+    chain.outcome(key("a1"), 1, 10n);
+    chain.recover(key("a1"));
+    chain.state.version = new Error("rpc offline");
+    const reader = readerFor(chain.client);
+    const first = await reader.forOutcomes(OUTCOMES);
+    expect(first.services.get(SERVICE)).toMatchObject({ failedCount: "1", recoveredCount: null });
+    chain.take();
+
+    // The head has not moved, yet the refresh walks again to read the version.
+    const unread = await refresh(reader);
+    expect(walked(chain.take())).toBe(true);
+    expect(unread.services.get(SERVICE)?.recoveredCount).toBeNull();
+
+    chain.state.version = "2.2.0";
+    const read = await refresh(reader);
+    expect(walked(chain.take())).toBe(true);
+    expect(read.services.get(SERVICE)).toMatchObject({ failedCount: "1", recoveredCount: "1" });
+
+    // Once read, the cursor takes over again.
+    chain.mine();
+    await refresh(reader);
+    expect(walked(chain.take())).toBe(false);
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it("finds a registration whose log was missed within an hour by the record count", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-11-28T00:00:00Z"));
+    const chain = fakeChain();
+    chain.register(key("a1"));
+    chain.mine(40n);
+    const reader = readerFor(chain.client);
+    await reader.forOutcomes(OUTCOMES);
+    chain.take();
+
+    // An hour on, a pass that re-reads nothing reads the count on its own; it matches.
+    vi.setSystemTime(new Date("2026-11-28T01:00:00Z"));
+    chain.mine();
+    await refresh(reader);
+    let reads = chain.take();
+    expect(reads.readContract).toEqual(["getRecordCount"]);
+    expect(walked(reads)).toBe(false);
+    chain.mine();
+    await refresh(reader);
+    expect(chain.take().readContract).toEqual([]);
+
+    // A registration whose log is missed, on passes that touch nothing.
+    chain.register(key("a2"), {}, true);
+    vi.setSystemTime(new Date("2026-11-28T01:30:00Z"));
+    chain.mine();
+    expect((await refresh(reader)).services.get(SERVICE)?.transactionCount).toBe("1");
+    reads = chain.take();
+    expect(reads.readContract).toEqual([]);
+    expect(walked(reads)).toBe(false);
+
+    // The next hourly count differs: the refresh walks and shows it.
+    vi.setSystemTime(new Date("2026-11-28T02:00:01Z"));
+    chain.mine();
+    const counted = await refresh(reader);
+    reads = chain.take();
+    expect(reads.readContract[0]).toBe("getRecordCount");
+    expect(walked(reads)).toBe(true);
+    expect(counted.services.get(SERVICE)?.transactionCount).toBe("2");
+    expect(info).toHaveBeenCalledWith("public reputation projection walks every record", {
+      reason: "the record count differs from the projection",
+    });
+  });
+
+  it("refreshes every 10 seconds after Daski's own write until the head reaches its block, for at most 5 minutes", async () => {
+    vi.useFakeTimers();
+    const chain = fakeChain();
+    chain.register(key("a1"));
+    chain.mine(40n);
+    const reader = readerFor(chain.client);
+    await reader.forOutcomes(OUTCOMES);
+    chain.take();
+
+    // The write lands in a block the finality tag's head has not reached.
+    chain.state.safe = chain.state.head;
+    chain.outcome(key("a1"), 0, 30n);
+    reader.invalidate(chain.state.head);
+    await reader.settled();
+    expect(chain.take()).toMatchObject({ getBlock: 1, getLogs: [] });
+    // Each catch-up refresh whose head has not moved is a single block read.
+    await vi.advanceTimersByTimeAsync(10_000);
+    await reader.settled();
+    expect(chain.take()).toMatchObject({ getBlock: 1, getLogs: [], multicalls: [], readContract: [] });
+
+    chain.state.safe = null;
+    await vi.advanceTimersByTimeAsync(10_000);
+    await reader.settled();
+    expect(chain.take().getLogs).toHaveLength(1);
+    expect((await reader.forOutcomes(OUTCOMES)).services.get(SERVICE)?.completedCount).toBe("1");
+    // Reached: the catch-up refreshes stop.
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(chain.take().getBlock).toBe(0);
+
+    // A head that never reaches the write: refreshes every 10 seconds, for 5 minutes.
+    chain.state.safe = chain.state.head;
+    chain.confirm(key("a1"), 1);
+    reader.invalidate(chain.state.head);
+    await reader.settled();
+    await vi.advanceTimersByTimeAsync(5 * 60_000 + 30_000);
+    await reader.settled();
+    const waited = chain.take();
+    expect(waited.getBlock).toBeGreaterThanOrEqual(30);
+    expect(waited.getBlock).toBeLessThanOrEqual(32);
+    expect(waited.getLogs).toEqual([]);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(chain.take().getBlock).toBe(0);
+    reader.stop();
+  });
+
+  it("skips a scheduled refresh within half an interval of another", async () => {
+    vi.useFakeTimers();
+    const chain = fakeChain();
+    chain.register(key("a1"));
+    const reader = readerFor(chain.client);
+    await reader.forOutcomes(OUTCOMES);
+    reader.start();
+
+    // A write's refresh at 80 seconds stands in for the tick at 90.
+    await vi.advanceTimersByTimeAsync(80_000);
+    chain.mine();
+    reader.invalidate();
+    await reader.settled();
+    chain.take();
+    await vi.advanceTimersByTimeAsync(10_000);
+    await reader.settled();
+    expect(chain.take().getBlock).toBe(0);
+    // The tick at 180 runs.
+    await vi.advanceTimersByTimeAsync(90_000);
+    await reader.settled();
+    expect(chain.take().getBlock).toBe(1);
+    reader.stop();
   });
 });

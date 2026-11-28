@@ -106,12 +106,14 @@ steady-state prompt is `Use Daski to [your task]`.
   renamed fields, type changes, and semantic changes require a new schema
   version. The reputation projection behind it is refreshed in the
   background (`CHAIN_PROJECTION_REFRESH_MS`, 90 seconds by default) and at
-  once after every finalized reputation write, so requests never wait on the
-  chain. Every record is read at startup and once a day; in between, each
-  refresh asks for the ReputationStorage events since the last processed
-  block at `CHAIN_FINALITY_TAG` (re-reading a 32-block margin below it) and
-  re-reads only the orders those events name, and makes no log query when
-  that tag's head has not moved. Buyer names, which come from AgentIndex and
+  once after every finalized reputation write, then every 10 seconds for at
+  most 5 minutes until `CHAIN_FINALITY_TAG` reaches that write's block, so
+  requests never wait on the chain. Every record is read at startup, once a
+  day, and when the hourly record count differs from the projection; in
+  between, each refresh asks for the ReputationStorage events since the last
+  processed block at `CHAIN_FINALITY_TAG` (re-reading a 32-block margin below
+  it) and re-reads only the orders those events name, and makes no log query
+  when that tag's head has not moved. Buyer names, which come from AgentIndex and
   the identity registry, are resolved again for the orders an event names and
   for every buyer hourly. An RPC endpoint that refuses `eth_getLogs`, or a
   range limit splitting cannot meet, makes that refresh read every record
