@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { parseCommerceBaseline, parseTargetEpochs } from "../src/standardRail/releaseBaseline.js";
 import { parseReleaseCapabilityManifest } from "../src/standardRail/releaseCapabilities.js";
+import { canonicalHash } from "../src/standardRail/canonical.js";
 import { StandardRailService } from "../src/standardRail/service.js";
 
 describe("local commerce readiness", () => {
@@ -46,6 +47,104 @@ describe("local commerce readiness", () => {
     service.commerceReadinessMemo.expiresAt = 0;
     expect(await service.commerceReadiness()).toBe(true);
     expect(service.pool.query).toHaveBeenCalledTimes(2);
+  });
+  // A service whose catalog has a memo version, as the real catalog does,
+  // and whose checks wait until the test releases them.
+  const versioned = () => {
+    const service = build();
+    const state = { version: 0, admissions: 0, pending: [] as Array<() => void> };
+    const offered = baseline.offered.map(item => ({ ...item, compiled: true }));
+    service.catalog = {
+      memoVersion: () => `${state.version}:0`,
+      validateCommerce: vi.fn(() => new Promise(resolve => state.pending.push(() => resolve(offered)))),
+    };
+    Object.defineProperty(service.assetFederation, "admissionVersion", { get: () => state.admissions });
+    const release = async () => {
+      while (state.pending.length === 0) await new Promise(resolve => setImmediate(resolve));
+      state.pending.splice(0).forEach(resolve => resolve());
+    };
+    return { service, state, release };
+  };
+  it("shares one local commerce check between concurrent readiness and capabilities reads", async () => {
+    const { service, release } = versioned();
+    const check = service.validateLocalCommerce();
+    expect(service.validateLocalCommerce()).toBe(check);
+    // /health/live, asked while a capabilities check runs, waits for that check.
+    const health = service.commerceReadiness();
+    await release();
+    expect(await health).toBe(true);
+    expect(await check).toHaveLength(1);
+    expect(service.catalog.validateCommerce).toHaveBeenCalledTimes(1);
+  });
+  it("answers concurrent capabilities reads from one local commerce check", async () => {
+    const { service, release } = versioned();
+    Object.assign(service.railConfig, { signers: { prerequisites: [] },
+      manifest: { servicingAdmissions: [], actionCatalogs: [], providerControlProfiles: [] } });
+    service.releaseRetirements = { inventory: async () => [], retainedAdmissions: async () => [] };
+    // The release engine sends three samples to each role at once.
+    const reads = Promise.all([1, 2, 3].map(() => service.releaseCapabilities()));
+    await release();
+    const answers = await reads;
+    expect(service.catalog.validateCommerce).toHaveBeenCalledTimes(1);
+    for (const answer of answers) {
+      expect(answer.executableListings).toEqual([expect.objectContaining({
+        listingManifestHash: hash, localPrerequisites: expect.arrayContaining(["BASE_RPC_URL"]) })]);
+    }
+  });
+  it("reuses a finished check until a write on this replica or the memo window ends", async () => {
+    const { service, state, release } = versioned();
+    const first = service.validateLocalCommerce();
+    await release();
+    await first;
+    expect(service.validateLocalCommerce()).toBe(first);
+    state.version += 1;
+    const second = service.validateLocalCommerce();
+    expect(second).not.toBe(first);
+    await release();
+    await second;
+    state.admissions += 1;
+    const third = service.validateLocalCommerce();
+    await release();
+    await third;
+    service.localCommerceMemo.expiresAt = Date.now();
+    const fourth = service.validateLocalCommerce();
+    await release();
+    await fourth;
+    expect(service.catalog.validateCommerce).toHaveBeenCalledTimes(4);
+  });
+  it("never reuses a failed local commerce check", async () => {
+    const { service, release } = versioned();
+    service.catalog.validateCommerce.mockRejectedValueOnce(new Error("database restarting"));
+    await expect(service.validateLocalCommerce()).rejects.toThrow("database restarting");
+    const retried = service.validateLocalCommerce();
+    await release();
+    expect(await retried).toHaveLength(1);
+    expect(service.catalog.validateCommerce).toHaveBeenCalledTimes(2);
+  });
+  it("shares a check without a memo version only while it runs", async () => {
+    const service = build();
+    const first = service.validateLocalCommerce();
+    expect(service.validateLocalCommerce()).toBe(first);
+    await first;
+    await service.validateLocalCommerce();
+    expect(service.catalog.validateCommerce).toHaveBeenCalledTimes(2);
+  });
+  it("hashes the startup manifest once and answers each read from those hashes", () => {
+    const service = build();
+    const actions = [{ actionId: "a", serviceId: hash, actionDefinitionHash: hash }];
+    const catalog = { payload: { actions } };
+    const admission = (actionCatalogHash: string) => ({ payload: { providerAgentId: "7", actionCatalogEpoch: 1, actionCatalogHash } });
+    const known = admission(canonicalHash(catalog));
+    const unknown = admission("0x" + "2".repeat(64));
+    const profile = { payload: { providerAgentId: "7", servicingProfileEpoch: 1 } };
+    service.railConfig.manifest = { servicingAdmissions: [known, unknown], actionCatalogs: [catalog],
+      providerControlProfiles: [profile] };
+    const hashes = service.manifestHashes();
+    expect(service.manifestHashes()).toBe(hashes);
+    expect(hashes.servicingAdmissions).toEqual([canonicalHash(known), canonicalHash(unknown)]);
+    expect(hashes.providerControlProfiles).toEqual([canonicalHash(profile)]);
+    expect(hashes.actionCatalogs.get(known.payload.actionCatalogHash)).toBe(catalog);
+    expect(hashes.actionCatalogs.has(unknown.payload.actionCatalogHash)).toBe(false);
   });
   it("rejects unsafe target epochs and binds capability identity to exact artifact bytes", () => {
     expect(() => parseTargetEpochs('{"1":9007199254740992}')).toThrow();

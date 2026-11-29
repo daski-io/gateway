@@ -35,6 +35,7 @@ function exact(value: unknown, keys: readonly string[]): void {
 
 export class StandardAssetFederation {
   private readonly activeAdmissions = new Map<string, SignedEnvelope<ProviderServicingAdmissionV1>>();
+  private admissionWrites = 0;
 
   constructor(
     private readonly pool: Pool,
@@ -49,6 +50,15 @@ export class StandardAssetFederation {
     private readonly providerReputation?: (providerAgentId: string) => Promise<unknown>,
     private readonly permitPool: Pool = pool,
   ) {}
+
+  /**
+   * Bumped after this replica commits a servicing admission change. A
+   * provider's current admission names the control profile its listings use,
+   * so the local commerce check keys its memo on this counter.
+   */
+  get admissionVersion(): number {
+    return this.admissionWrites;
+  }
 
   async activateAdmissions(options: { readOnly?: boolean } = {}): Promise<void> {
     const grouped = new Map<string, Array<SignedEnvelope<ProviderServicingAdmissionV1>>>();
@@ -104,6 +114,7 @@ export class StandardAssetFederation {
           this.activeAdmissions.set(providerAgentId, active);
           continue;
         }
+        let wrote = false;
         await client.query(`INSERT INTO standard_asset_action_targets(provider_agent_id,target_epoch)
           VALUES($1,$2) ON CONFLICT(provider_agent_id) DO NOTHING`, [providerAgentId, ceiling]);
         for (const admission of admissions.sort((left, right) =>
@@ -142,11 +153,13 @@ export class StandardAssetFederation {
               admission, admission.payload.validBefore],
           );
           active = admission;
+          wrote = true;
         }
         if (!active || !admissions.some((item) => canonicalHash(item) === canonicalHash(active!))) {
           throw Object.assign(new Error("Current servicing admission is absent from the marketplace manifest"), { code: "SERVICING_CURRENT_ADMISSION_MISSING" });
         }
         await client.query("COMMIT");
+        if (wrote) this.admissionWrites += 1;
         this.activeAdmissions.set(providerAgentId, active);
       } catch (error) {
         await client.query("ROLLBACK").catch(() => undefined);

@@ -139,11 +139,19 @@ describe("servicing-admission activation against PostgreSQL", () => {
       const service = federation(pool, [active, suspended]);
       await service.activateAdmissions({ readOnly: true });
       expect((await pool.query("SELECT * FROM standard_provider_servicing_admissions")).rows).toEqual([]);
+      // The local commerce memo keys on this counter: only a committed
+      // admission change bumps it.
+      expect(service.admissionVersion).toBe(0);
       await service.activateAdmissions();
       expect((await service.targetStatus("1")).currentEpoch).toBe(1);
+      expect(service.admissionVersion).toBe(1);
+      await service.activateAdmissions();
+      await service.activateAdmissions({ readOnly: true });
+      expect(service.admissionVersion).toBe(1);
       await service.setTarget({ requestId: "suspend-admission", providerAgentId: "1", expectedEpoch: 1, targetEpoch: 2 });
       await service.activateAdmissions();
       expect(service.activeServicing("1")).toBeNull();
+      expect(service.admissionVersion).toBe(2);
       const current = await pool.query<{
         epoch: number;
         enabled: boolean;

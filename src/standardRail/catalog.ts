@@ -443,9 +443,10 @@ export class StandardRailCatalog {
   /**
    * The memo key: the registration store's mutation counter and, when hosted
    * approvals are on, the approvals this process has seen change. Null for a
-   * store without a counter (test doubles), which is never memoized.
+   * store without a counter (test doubles), which is never memoized. The
+   * service's local commerce check keys its memo on it too.
    */
-  private memoVersion(): string | null {
+  memoVersion(): string | null {
     const version = (this.registrations as Partial<ServiceRegistrationStore>).mutationVersion;
     if (typeof version !== "number") return null;
     return `${version}:${this.hostedOrigins.size > 0 ? this.approvals?.reader.version ?? 0 : 0}`;
