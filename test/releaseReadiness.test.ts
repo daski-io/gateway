@@ -67,10 +67,13 @@ describe("local commerce readiness", () => {
   };
   it("shares one local commerce check between concurrent readiness and capabilities reads", async () => {
     const { service, release } = versioned();
+    const asked = vi.spyOn(service, "validateLocalCommerce");
     const check = service.validateLocalCommerce();
     expect(service.validateLocalCommerce()).toBe(check);
     // /health/live, asked while a capabilities check runs, waits for that check.
     const health = service.commerceReadiness();
+    await vi.waitFor(() => expect(asked).toHaveBeenCalledTimes(3));
+    expect(asked.mock.results[2]!.value).toBe(check);
     await release();
     expect(await health).toBe(true);
     expect(await check).toHaveLength(1);
@@ -104,6 +107,7 @@ describe("local commerce readiness", () => {
     await second;
     state.admissions += 1;
     const third = service.validateLocalCommerce();
+    expect(third).not.toBe(second);
     await release();
     await third;
     service.localCommerceMemo.expiresAt = Date.now();
@@ -111,6 +115,45 @@ describe("local commerce readiness", () => {
     await release();
     await fourth;
     expect(service.catalog.validateCommerce).toHaveBeenCalledTimes(4);
+  });
+  it("runs one check at a time: a newer one waits, and callers meanwhile share it", async () => {
+    const { service, state, release } = versioned();
+    const first = service.validateLocalCommerce();
+    state.version += 1;
+    const second = service.validateLocalCommerce();
+    state.version += 1;
+    expect(service.validateLocalCommerce()).toBe(second);
+    expect(second).not.toBe(first);
+    // The newer check has not started: only the running one reads.
+    expect(service.catalog.validateCommerce).toHaveBeenCalledTimes(1);
+    await release();
+    await first;
+    await release();
+    await second;
+    expect(service.catalog.validateCommerce).toHaveBeenCalledTimes(2);
+    // It read the version current when it started, so it is reused.
+    expect(service.validateLocalCommerce()).toBe(second);
+  });
+  it("keeps the next check when the running one fails", async () => {
+    const { service, state, release } = versioned();
+    service.catalog.validateCommerce.mockImplementationOnce(() => new Promise((_, reject) =>
+      state.pending.push(() => reject(new Error("unsupported schema")))));
+    const first = service.validateLocalCommerce();
+    state.version += 1;
+    const second = service.validateLocalCommerce();
+    await release();
+    await expect(first).rejects.toThrow("unsupported schema");
+    expect(service.validateLocalCommerce()).toBe(second);
+    await release();
+    expect(await second).toHaveLength(1);
+  });
+  it("reads a check again when Postgres could not complete it", async () => {
+    const { service, release } = versioned();
+    service.catalog.validateCommerce.mockRejectedValueOnce(Object.assign(new Error("deadlock detected"), { code: "40P01" }));
+    const check = service.validateLocalCommerce();
+    await release();
+    expect(await check).toHaveLength(1);
+    expect(service.catalog.validateCommerce).toHaveBeenCalledTimes(2);
   });
   it("never reuses a failed local commerce check", async () => {
     const { service, release } = versioned();

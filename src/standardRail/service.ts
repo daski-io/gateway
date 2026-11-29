@@ -568,33 +568,52 @@ export class StandardRailService {
   }
 
   private localCommerceMemo?: {
+    /** What the check read, taken when it started; null before it starts. */
     version: string | null;
+    started: boolean;
     expiresAt: number;
     result: ReturnType<StandardRailService["checkLocalCommerce"]>;
   };
 
   /**
    * The local commerce check, shared by startup, /health/live and the release
-   * capabilities read. Concurrent callers wait for one check, and a finished
-   * check is reused while its memo version holds, for LOCAL_COMMERCE_MEMO_MS.
-   * A check rebuilds every paid listing and costs about a CPU-second on the
-   * sandbox catalog; run once per caller, the release engine's concurrent
-   * reads held the whole event loop for seconds (sandbox release, November 29,
-   * 2026). A failed check is never reused.
+   * capabilities read. A check rebuilds every paid listing and costs about a
+   * CPU-second on the sandbox catalog; run once per caller, the release
+   * engine's concurrent reads held the whole event loop for seconds (sandbox
+   * release, November 29, 2026). So:
+   *
+   * - callers share a running check while its memo version holds, and a
+   *   finished one for LOCAL_COMMERCE_MEMO_MS after it;
+   * - one check runs at a time: a caller that needs a newer one waits for the
+   *   running check to end, and callers arriving meanwhile share that next
+   *   check, which reads what is current when it starts;
+   * - a failed check is never reused; one Postgres could not complete is
+   *   read again first.
    */
   private validateLocalCommerce(): ReturnType<StandardRailService["checkLocalCommerce"]> {
-    const version = this.localCommerceVersion();
     const memo = this.localCommerceMemo;
-    if (memo && memo.version === version && memo.expiresAt > Date.now()) return memo.result;
-    const result = this.checkLocalCommerce();
-    const next = { version, expiresAt: Number.POSITIVE_INFINITY, result };
+    if (memo && !memo.started) return memo.result;
+    if (memo && memo.version === this.localCommerceVersion() && memo.expiresAt > Date.now()) return memo.result;
+    const running = memo?.expiresAt === Number.POSITIVE_INFINITY ? memo.result : undefined;
+    const next: NonNullable<StandardRailService["localCommerceMemo"]> = {
+      version: null, started: false, expiresAt: Number.POSITIVE_INFINITY, result: undefined as never,
+    };
+    const start = () => {
+      next.started = true;
+      next.version = this.localCommerceVersion();
+      // The catalog fails a check on a read Postgres could not complete this
+      // time (a deadlock while another image starts); read it again here, so
+      // startup and readiness do not fail on it.
+      return retryTransientRead(() => this.checkLocalCommerce());
+    };
+    next.result = running ? running.then(start, start) : start();
     this.localCommerceMemo = next;
-    result.then(
+    next.result.then(
       // Without a version (test doubles) a check is shared only while it runs.
-      () => { next.expiresAt = version === null ? 0 : Date.now() + LOCAL_COMMERCE_MEMO_MS; },
+      () => { next.expiresAt = next.version === null ? 0 : Date.now() + LOCAL_COMMERCE_MEMO_MS; },
       () => { if (this.localCommerceMemo === next) this.localCommerceMemo = undefined; },
     );
-    return result;
+    return next.result;
   }
 
   /**
