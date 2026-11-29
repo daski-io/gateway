@@ -19,6 +19,7 @@ import type {
 import { logger } from "../util/logger.js";
 import { canonicalHash } from "./canonical.js";
 import type { StandardRailConfig } from "./config.js";
+import { isTransientDatabaseError } from "./errors.js";
 import { assertListingRoleSeparation } from "./listingRoles.js";
 import { assertPassiveProviderOutput } from "./providerOutput.js";
 import { DirectReputationReader } from "./reputationReader.js";
@@ -425,7 +426,11 @@ export class StandardRailCatalog {
           loaded.push({ serviceId: record.serviceId, serviceSlug: record.serviceSlug,
             skillId: prepared.skillId, skillContractHash: prepared.skillContractHash, executableDefinitionHash,
             listingManifestHash: listing.runtimeCommitmentHash, compiled: true as const });
-        } catch {
+        } catch (error) {
+          // A read Postgres could not complete this time fails the whole check,
+          // which is then read again and never reused, rather than leaving the
+          // listing out of a result the service shares.
+          if (isTransientDatabaseError(error)) throw error;
           // An already unbuildable non-baseline row must not take down healthy
           // commerce on restart. The exact offered baseline below stays strict.
           logger.warn("local listing excluded from readiness inventory", {
@@ -441,14 +446,16 @@ export class StandardRailCatalog {
   }
 
   /**
-   * The memo key: the registration store's mutation counter and, when hosted
-   * approvals are on, the approvals this process has seen change. Null for a
-   * store without a counter (test doubles), which is never memoized.
+   * The memo key: the registration store's mutation counter, the listings
+   * quarantined on this replica and, when hosted approvals are on, the
+   * approvals this process has seen change. Null for a store without a
+   * counter (test doubles), which is never memoized. The service's local
+   * commerce check keys its memo on it too.
    */
-  private memoVersion(): string | null {
+  memoVersion(): string | null {
     const version = (this.registrations as Partial<ServiceRegistrationStore>).mutationVersion;
     if (typeof version !== "number") return null;
-    return `${version}:${this.hostedOrigins.size > 0 ? this.approvals?.reader.version ?? 0 : 0}`;
+    return `${version}:${this.quarantined.size}:${this.hostedOrigins.size > 0 ? this.approvals?.reader.version ?? 0 : 0}`;
   }
 
   async listOutcomes(): Promise<PublicOutcomeV1[]> {

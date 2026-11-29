@@ -399,6 +399,20 @@ describe("listings of two providers on one origin", () => {
     });
   });
 
+  it("fail the readiness inventory on a read Postgres could not complete, and leave out an unbuildable listing", async () => {
+    at(NOW);
+    const store = registrationStore();
+    const failing = (error: Error) => new StandardRailCatalog(railConfig, appConfig,
+      { ...store, listingCommitments: async () => { throw error; } } as unknown as ServiceRegistrationStore,
+      async () => undefined,
+      { forOutcomes: async () => { throw new Error("reputation offline"); } } as unknown as DirectReputationReader);
+    // The service shares and reuses the inventory, so a deadlock must not
+    // quietly drop a listing from it: the check fails and is read again.
+    const deadlock = Object.assign(new Error("deadlock detected"), { code: "40P01" });
+    await expect(failing(deadlock).validateCommerce()).rejects.toBe(deadlock);
+    await expect(failing(new Error("listing row unreadable")).validateCommerce()).resolves.toEqual([]);
+  });
+
   it("do not assemble for a provider whose registered wallet is not the profile's", async () => {
     const provider = registered.get(PROFILE_ONLY_PROVIDER)!;
     const original = provider.record;
@@ -966,6 +980,15 @@ describe("a provider the gateway approved", () => {
     delete current[APPROVED];
     approvals.version += 1;
     expect(await sold()).toEqual([...PROVIDERS]);
+  });
+
+  it("changes its memo version when this replica quarantines a listing", () => {
+    const store = Object.assign(registrationStore(), { mutationVersion: 1 });
+    const memoized = new StandardRailCatalog(railConfig, appConfig, store, async () => undefined,
+      { forOutcomes: async () => { throw new Error("reputation offline"); } } as unknown as DirectReputationReader);
+    const before = memoized.memoVersion();
+    (memoized as unknown as { quarantined: Set<string> }).quarantined.add(`0x${"9".repeat(64)}`);
+    expect(memoized.memoVersion()).not.toBe(before);
   });
 
   it("is not sold without a current approval", async () => {

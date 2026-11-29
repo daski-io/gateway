@@ -286,6 +286,11 @@ export function facilitatorRefusalCode(verify: {
 
 const OPERATIONAL_HEALTH_MEMO_MS = 15_000;
 
+// A finished local commerce check is reused this long while what it reads is
+// unchanged on this replica: registrations, hosted approvals and servicing
+// admissions. A change made by another replica shows within this window.
+const LOCAL_COMMERCE_MEMO_MS = 5_000;
+
 // Startup waits this long for the first public reputation projection so the
 // first visitor does not pay for it; a slower chain finishes in the background.
 const PROJECTION_WARMUP_TIMEOUT_MS = 15_000;
@@ -562,7 +567,67 @@ export class StandardRailService {
     this.signerProbeInterval.unref();
   }
 
-  private async validateLocalCommerce() {
+  private localCommerceMemo?: {
+    /** What the check read, taken when it started; null before it starts. */
+    version: string | null;
+    started: boolean;
+    expiresAt: number;
+    result: ReturnType<StandardRailService["checkLocalCommerce"]>;
+  };
+
+  /**
+   * The local commerce check, shared by startup, /health/live and the release
+   * capabilities read. A check rebuilds every paid listing and costs about a
+   * CPU-second on the sandbox catalog; run once per caller, the release
+   * engine's concurrent reads held the whole event loop for seconds (sandbox
+   * release, November 29, 2026). So:
+   *
+   * - callers share a running check while its memo version holds, and a
+   *   finished one for LOCAL_COMMERCE_MEMO_MS after it;
+   * - one check runs at a time: a caller that needs a newer one waits for the
+   *   running check to end, and callers arriving meanwhile share that next
+   *   check, which reads what is current when it starts;
+   * - a failed check is never reused; one Postgres could not complete is
+   *   read again first.
+   */
+  private validateLocalCommerce(): ReturnType<StandardRailService["checkLocalCommerce"]> {
+    const memo = this.localCommerceMemo;
+    if (memo && !memo.started) return memo.result;
+    if (memo && memo.version === this.localCommerceVersion() && memo.expiresAt > Date.now()) return memo.result;
+    const running = memo?.expiresAt === Number.POSITIVE_INFINITY ? memo.result : undefined;
+    const next: NonNullable<StandardRailService["localCommerceMemo"]> = {
+      version: null, started: false, expiresAt: Number.POSITIVE_INFINITY, result: undefined as never,
+    };
+    const start = () => {
+      next.started = true;
+      next.version = this.localCommerceVersion();
+      // The catalog fails a check on a read Postgres could not complete this
+      // time (a deadlock while another image starts); read it again here, so
+      // startup and readiness do not fail on it.
+      return retryTransientRead(() => this.checkLocalCommerce());
+    };
+    next.result = running ? running.then(start, start) : start();
+    this.localCommerceMemo = next;
+    next.result.then(
+      // Without a version (test doubles) a check is shared only while it runs.
+      () => { next.expiresAt = next.version === null ? 0 : Date.now() + LOCAL_COMMERCE_MEMO_MS; },
+      () => { if (this.localCommerceMemo === next) this.localCommerceMemo = undefined; },
+    );
+    return next.result;
+  }
+
+  /**
+   * What the local commerce check reads, as this replica sees it change: the
+   * catalog's memo version (registration writes and hosted approvals) and the
+   * servicing admissions, which choose a provider's control profile.
+   */
+  private localCommerceVersion(): string | null {
+    const catalog = typeof this.catalog.memoVersion === "function" ? this.catalog.memoVersion() : null;
+    if (catalog === null) return null;
+    return `${catalog}:${this.assetFederation.admissionVersion ?? 0}`;
+  }
+
+  private async checkLocalCommerce() {
     const listings = await this.catalog.validateCommerce(this.railConfig.commerceBaseline?.offered.map(item => item.listingManifestHash) ?? []);
     const baseline = this.railConfig.commerceBaseline;
     if (baseline) {
@@ -622,22 +687,24 @@ export class StandardRailService {
     const { artifact, artifactManifestHash } = embeddedReleaseCapabilities();
     const current = await this.pool.query<{ admission_hash: Buffer }>(
       "SELECT admission_hash FROM standard_provider_servicing_admissions WHERE current");
-    const carriedAdmissions = this.railConfig.manifest.servicingAdmissions.map(admission => ({
-      providerAgentId: admission.payload.providerAgentId, admissionHash: canonicalHash(admission),
-      epoch: admission.payload.actionCatalogEpoch,
-      actionIds: this.railConfig.manifest.actionCatalogs.find(catalog =>
-        canonicalHash(catalog) === admission.payload.actionCatalogHash)?.payload.actions.map(action => action.actionId) ?? [],
-      actionCatalogHash: admission.payload.actionCatalogHash,
-      catalogKnown: this.railConfig.manifest.actionCatalogs.some(catalog => canonicalHash(catalog) === admission.payload.actionCatalogHash),
-      actions: this.railConfig.manifest.actionCatalogs.find(catalog =>
-        canonicalHash(catalog) === admission.payload.actionCatalogHash)?.payload.actions.map(action =>
+    const hashes = this.manifestHashes();
+    const carriedAdmissions = this.railConfig.manifest.servicingAdmissions.map((admission, index) => {
+      const catalog = hashes.actionCatalogs.get(admission.payload.actionCatalogHash);
+      return {
+        providerAgentId: admission.payload.providerAgentId, admissionHash: hashes.servicingAdmissions[index],
+        epoch: admission.payload.actionCatalogEpoch,
+        actionIds: catalog?.payload.actions.map(action => action.actionId) ?? [],
+        actionCatalogHash: admission.payload.actionCatalogHash,
+        catalogKnown: catalog !== undefined,
+        actions: catalog?.payload.actions.map(action =>
           ({serviceId:action.serviceId,actionDefinitionHash:action.actionDefinitionHash})) ?? null,
-    }));
+      };
+    });
     // The profiles of the manifest this process verified when it started.
     // The artifact route also answers every profile an earlier start stored,
     // so only this list says what the answering deployment carries.
-    const controlProfiles = this.railConfig.manifest.providerControlProfiles.map(profile => ({
-      providerAgentId: profile.payload.providerAgentId, profileHash: canonicalHash(profile),
+    const controlProfiles = this.railConfig.manifest.providerControlProfiles.map((profile, index) => ({
+      providerAgentId: profile.payload.providerAgentId, profileHash: hashes.providerControlProfiles[index],
       servicingProfileEpoch: profile.payload.servicingProfileEpoch,
       assetResponseKey: profile.payload.assetResponseKey, providerAudience: profile.payload.providerAudience,
     }));
@@ -655,6 +722,28 @@ export class StandardRailService {
       currentAdmissions: carriedAdmissions.filter(item => current.rows.some(row =>
         "0x" + row.admission_hash.toString("hex") === item.admissionHash)),
       workerFormats: ["standard-orders-v1", "dispatch-journal-v2", "review-journal-v1"],
+    };
+  }
+
+  private manifestHashesMemo?: {
+    servicingAdmissions: Hex[];
+    providerControlProfiles: Hex[];
+    actionCatalogs: Map<string, StandardRailConfig["manifest"]["actionCatalogs"][number]>;
+  };
+
+  /** The startup manifest's hashes: it never changes while the process runs. */
+  private manifestHashes() {
+    if (this.manifestHashesMemo) return this.manifestHashesMemo;
+    const { manifest } = this.railConfig;
+    const actionCatalogs = new Map<string, StandardRailConfig["manifest"]["actionCatalogs"][number]>();
+    for (const catalog of manifest.actionCatalogs) {
+      const hash = canonicalHash(catalog);
+      if (!actionCatalogs.has(hash)) actionCatalogs.set(hash, catalog);
+    }
+    return this.manifestHashesMemo = {
+      servicingAdmissions: manifest.servicingAdmissions.map(admission => canonicalHash(admission)),
+      providerControlProfiles: manifest.providerControlProfiles.map(profile => canonicalHash(profile)),
+      actionCatalogs,
     };
   }
 
