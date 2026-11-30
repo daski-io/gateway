@@ -403,6 +403,7 @@ describe("free skill file inputs", () => {
     ["an upload address on another port", [{ ...LOGO, uploadUrl: "https://provider.example:8443/files/logo" }]],
     ["an upload address with credentials", [{ ...LOGO, uploadUrl: "https://user:secret@provider.example/files/logo" }]],
     ["an upload address with a fragment", [{ ...LOGO, uploadUrl: "https://provider.example/files/logo#part" }]],
+    ["an upload address with an empty fragment", [{ ...LOGO, uploadUrl: "https://provider.example/files/logo#" }]],
     ["a relative upload address", [{ ...LOGO, uploadUrl: "/files/logo" }]],
     ["an upload address that is not a string", [{ ...LOGO, uploadUrl: 1 }]],
     ["one valid and one invalid entry", [LOGO, { ...LOGO, field: "photoUrl", maxBytes: 0 }]],

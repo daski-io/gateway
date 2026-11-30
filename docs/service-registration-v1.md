@@ -209,7 +209,8 @@ also accept the file itself, uploaded to the provider.
   or wildcards.
 - `maxBytes`: an integer from 1 to 104,857,600 (100 MB).
 - `uploadUrl`: HTTPS on the card's own origin, without credentials or a
-  fragment. The gateway keeps it in normalized form.
+  fragment (no `#` at all, even an empty one). The gateway keeps it in
+  normalized form.
 
 A declaration that breaks any rule is left out whole and the skill is still
 listed; one on any other skill is ignored. The gateway publishes a valid

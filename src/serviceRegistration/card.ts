@@ -266,6 +266,11 @@ function parseFileInputs(value: unknown, cardOrigin: string): FreeSkillFileInput
       !Number.isSafeInteger(maxBytes) || (maxBytes as number) < 1 ||
       (maxBytes as number) > FILE_INPUT_MAX_BYTES
     ) throw new Error("file input size limit is invalid");
+    // An empty fragment parses to an empty hash and would be kept with its
+    // "#": refuse the character itself.
+    if (typeof entry.uploadUrl !== "string" || entry.uploadUrl.includes("#")) {
+      throw new Error("file upload URL is invalid");
+    }
     return {
       field,
       mediaTypes: [...mediaTypes] as string[],
