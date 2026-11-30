@@ -151,7 +151,11 @@ steady-state prompt is `Use Daski to [your task]`.
   An owner runs them on an asset it bought through `/wallet/assets/action`.
   `freeSkills` are the card's open free A2A skills (`access: "open-free-a2a"`)
   that are neither listings nor owner actions; buyers call them on the
-  provider's own A2A endpoint. Names and descriptions come from the provider
+  provider's own A2A endpoint. Each has `skillId`, `name`, `description`,
+  `documentationUrl` and, only when the card declares one, `fileInputs`: the
+  input fields that also take the file itself through the provider's upload
+  route ([free skill file inputs](docs/service-registration-v1.md#free-skill-file-inputs)).
+  Names and descriptions come from the provider
   card's A2A skill list, refreshed with the card, and bind nothing; an owner
   action the card does not present shows its `actionId` as its name and a null
   description. A failed admission read lists no owner actions.

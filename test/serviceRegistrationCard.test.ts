@@ -281,4 +281,144 @@ describe("supplementary skill presentations", () => {
   it("is empty when the card has no A2A skill list", () => {
     expect(parseProviderServiceCard(card(), expected).supplementarySkills).toEqual([]);
   });
+
+  // The stored card is hashed. This value is the hash of this card as stored
+  // before free skills could declare file inputs: a card that declares none
+  // must keep it byte for byte, so no refresh rewrites an existing card.
+  it("keeps the stored-card hash of a card that declares no file inputs", () => {
+    const parsed = parseProviderServiceCard(withOtherSkills([
+      { id: "get-orbit", name: "Get Orbit", description: "Read a reserved orbit." },
+      { id: "get-pricing", name: "Get Pricing", description: "Free price list." },
+    ], {
+      "get-orbit": { access: "gateway-managed-wallet", paymentRequired: false, assetType: "orbital-slot" },
+      "get-pricing": { access: "open-free-a2a", paymentRequired: false, assetType: null },
+    }), expected);
+
+    expect(parsed.supplementarySkills).toHaveLength(2);
+    for (const entry of parsed.supplementarySkills!) {
+      expect(Object.hasOwn(entry, "fileInputs")).toBe(false);
+    }
+    expect(canonicalHash(parsed)).toBe("0xbacd074d593355b4c6928b621f5d0f528ca1c41589b64e687d2be343f2ca4121");
+  });
+});
+
+describe("free skill file inputs", () => {
+  const LOGO = {
+    field: "logoUrl",
+    mediaTypes: ["image/png", "image/jpeg", "image/svg+xml"],
+    maxBytes: 20_971_520,
+    uploadUrl: "https://provider.example/files/orbital-logistics/preview-orbit/logoUrl",
+  };
+  const PREVIEW = {
+    skillId: "preview-orbit",
+    name: "Preview Orbit",
+    description: "Free orbit preview.",
+    tags: [],
+    documentationUrl: null,
+    access: "open-free-a2a",
+    paymentRequired: false,
+    assetType: null,
+  };
+
+  // A card whose only other skill is preview-orbit, with the given Daski v1
+  // metadata; `fileInputs` is set only when one is given.
+  function parsedWith(
+    fileInputs: unknown,
+    meta: Record<string, unknown> = { access: "open-free-a2a", paymentRequired: false, assetType: null },
+  ) {
+    const raw = card() as ReturnType<typeof card> & { skills?: unknown };
+    raw.skills = [{ id: "preview-orbit", name: "Preview Orbit", description: "Free orbit preview." }];
+    Object.assign(raw.extensions["https://daski.io/a2a/v1"], {
+      skills: { "preview-orbit": fileInputs === undefined ? meta : { ...meta, fileInputs } },
+    });
+    return parseProviderServiceCard(raw, expected);
+  }
+
+  it("keeps a free skill's declaration, outside the contract", () => {
+    const proof = {
+      field: "proof_File2",
+      mediaTypes: ["application/pdf"],
+      maxBytes: 1,
+      uploadUrl: "https://provider.example/files/proof?kind=pdf",
+    };
+    const plain = parseProviderServiceCard(card(), expected);
+    const parsed = parsedWith([LOGO, proof]);
+
+    expect(parsed.supplementarySkills).toStrictEqual([{ ...PREVIEW, fileInputs: [LOGO, proof] }]);
+    expect(parsed.serviceContractHash).toBe(plain.serviceContractHash);
+    expect(parsed.skillContractSetHash).toBe(plain.skillContractSetHash);
+    expect(listingReuseScopeHash(parsed)).toBe(listingReuseScopeHash(plain));
+    expect(() => canonicalHash(parsed)).not.toThrow();
+  });
+
+  it("accepts the declaration's limits and keeps upload addresses in normalized form", () => {
+    const entries = [
+      { ...LOGO, field: `a${"_".repeat(63)}` },
+      { ...LOGO, field: "Z9", mediaTypes: Array.from({ length: 16 }, (_, index) => `image/x-type${index}`) },
+      { ...LOGO, field: "b", maxBytes: 104_857_600 },
+      { ...LOGO, field: "c", mediaTypes: ["application/vnd.example+json"], uploadUrl: "https://PROVIDER.example:443/files/c" },
+    ];
+
+    expect(parsedWith(entries).supplementarySkills![0]!.fileInputs).toStrictEqual([
+      entries[0], entries[1], entries[2],
+      { ...entries[3], uploadUrl: "https://provider.example/files/c" },
+    ]);
+  });
+
+  const { uploadUrl: _uploadUrl, ...withoutUploadUrl } = LOGO;
+  it.each([
+    ["an object instead of a list", LOGO],
+    ["null", null],
+    ["a string", "logoUrl"],
+    ["an empty list", []],
+    ["five entries", ["a", "b", "c", "d", "e"].map((field) => ({ ...LOGO, field }))],
+    ["an entry that is not an object", [LOGO, "photoUrl"]],
+    ["an entry that is a list", [[LOGO]]],
+    ["a repeated field", [LOGO, { ...LOGO, mediaTypes: ["image/png"] }]],
+    ["a field starting with a digit", [{ ...LOGO, field: "1logo" }]],
+    ["a field starting with an underscore", [{ ...LOGO, field: "_logo" }]],
+    ["a field with a hyphen", [{ ...LOGO, field: "logo-url" }]],
+    ["a field of 65 characters", [{ ...LOGO, field: `a${"b".repeat(64)}` }]],
+    ["an empty field", [{ ...LOGO, field: "" }]],
+    ["a field that is not a string", [{ ...LOGO, field: 7 }]],
+    ["a missing key", [withoutUploadUrl]],
+    ["an unknown key", [{ ...LOGO, required: true }]],
+    ["no media types", [{ ...LOGO, mediaTypes: [] }]],
+    ["17 media types", [{ ...LOGO, mediaTypes: Array.from({ length: 17 }, (_, index) => `image/x${index}`) }]],
+    ["an uppercase media type", [{ ...LOGO, mediaTypes: ["image/PNG"] }]],
+    ["a media type with a parameter", [{ ...LOGO, mediaTypes: ["text/plain; charset=utf-8"] }]],
+    ["a media type with a bare parameter", [{ ...LOGO, mediaTypes: ["text/plain;charset=utf-8"] }]],
+    ["a media type without a subtype", [{ ...LOGO, mediaTypes: ["image"] }]],
+    ["a wildcard media type", [{ ...LOGO, mediaTypes: ["image/*"] }]],
+    ["media types that are not a list", [{ ...LOGO, mediaTypes: "image/png" }]],
+    ["a media type that is not a string", [{ ...LOGO, mediaTypes: ["image/png", 42] }]],
+    ["a size limit of zero", [{ ...LOGO, maxBytes: 0 }]],
+    ["a negative size limit", [{ ...LOGO, maxBytes: -1 }]],
+    ["a size limit above 100 MB", [{ ...LOGO, maxBytes: 104_857_601 }]],
+    ["a fractional size limit", [{ ...LOGO, maxBytes: 1.5 }]],
+    ["a size limit as a string", [{ ...LOGO, maxBytes: "1024" }]],
+    ["an HTTP upload address", [{ ...LOGO, uploadUrl: "http://provider.example/files/logo" }]],
+    ["an upload address on another host", [{ ...LOGO, uploadUrl: "https://other.example/files/logo" }]],
+    ["an upload address on a subdomain", [{ ...LOGO, uploadUrl: "https://files.provider.example/files/logo" }]],
+    ["an upload address on another port", [{ ...LOGO, uploadUrl: "https://provider.example:8443/files/logo" }]],
+    ["an upload address with credentials", [{ ...LOGO, uploadUrl: "https://user:secret@provider.example/files/logo" }]],
+    ["an upload address with a fragment", [{ ...LOGO, uploadUrl: "https://provider.example/files/logo#part" }]],
+    ["a relative upload address", [{ ...LOGO, uploadUrl: "/files/logo" }]],
+    ["an upload address that is not a string", [{ ...LOGO, uploadUrl: 1 }]],
+    ["one valid and one invalid entry", [LOGO, { ...LOGO, field: "photoUrl", maxBytes: 0 }]],
+  ])("leaves out a declaration with %s and keeps the skill", (_label, fileInputs) => {
+    const [entry] = parsedWith(fileInputs).supplementarySkills!;
+    expect(entry).toStrictEqual(PREVIEW);
+    expect(Object.hasOwn(entry!, "fileInputs")).toBe(false);
+  });
+
+  it.each([
+    ["an owner action", { access: "gateway-managed-wallet", paymentRequired: false, assetType: "orbital-slot" }],
+    ["a paid skill", { access: "open-free-a2a", paymentRequired: true, assetType: null }],
+    ["a skill without an access mode", { paymentRequired: false }],
+  ])("reads no declaration on %s", (_label, meta) => {
+    const [entry] = parsedWith([LOGO], meta).supplementarySkills!;
+    expect(entry).toBeDefined();
+    expect(Object.hasOwn(entry!, "fileInputs")).toBe(false);
+  });
 });

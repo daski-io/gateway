@@ -452,7 +452,22 @@ describe("public owner actions", () => {
       ...CATALOG_ACTIONS,
       action("get-pricing", { serviceId: hash("c") }),
     ]);
-    expect(view.freeSkills.map((item) => item.skillId)).toEqual(["get-pricing"]);
+    expect(view.freeSkills.map((item) => item.skillId)).toEqual(["get-pricing", "check-sample-photo"]);
+  });
+
+  it("presents a free skill's file inputs only when its card declares them", () => {
+    const view = publicServiceView(registrationFromFixture(), new Map(), CATALOG_ACTIONS);
+    const expected = fixture.services[0].freeSkills;
+
+    expect(view.freeSkills).toStrictEqual(expected);
+    expect(JSON.stringify(view.freeSkills)).toBe(JSON.stringify(expected));
+    expect(Object.keys(view.freeSkills[0]!)).toEqual(["skillId", "name", "description", "documentationUrl"]);
+    expect(view.freeSkills[1]!.fileInputs).toEqual([{
+      field: "photoUrl",
+      mediaTypes: ["image/jpeg", "image/png"],
+      maxBytes: 10_485_760,
+      uploadUrl: "https://provider.example/files/lab-analysis/check-sample-photo/photoUrl",
+    }]);
   });
 
   it("presents a stored card from before supplementary skills with bare owner actions", () => {

@@ -88,6 +88,20 @@ export interface PublishedSkillContract {
 }
 
 /**
+ * A free skill input field that also takes the file itself: the client sends
+ * the file's bytes to `uploadUrl` (on the card's origin) and merges the
+ * returned input fragment into the skill input in place of `field`.
+ */
+export interface FreeSkillFileInput {
+  /** The skill input property that otherwise takes an HTTPS link to the file. */
+  field: string;
+  /** Lowercase `type/subtype` values without parameters. */
+  mediaTypes: string[];
+  maxBytes: number;
+  uploadUrl: string;
+}
+
+/**
  * Presentation of a card skill that is not a registered listing: an owner
  * action on a purchased asset or a free skill called on the provider's own
  * A2A endpoint. Display only: it binds nothing, is outside every hashed
@@ -103,6 +117,12 @@ export interface SupplementarySkillPresentation {
   access: string | null;
   paymentRequired: boolean | null;
   assetType: string | null;
+  /**
+   * An open free skill's valid file-input declaration. The key is present
+   * only when the card declares one, so the stored hash of every entry
+   * without one is unchanged.
+   */
+  fileInputs?: FreeSkillFileInput[];
 }
 
 export interface ProviderServiceCard {
