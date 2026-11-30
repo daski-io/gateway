@@ -301,6 +301,7 @@ export function createStandardMetaRouter(args: {
         "daski_get_outcome",
         "daski_get_outcome_requirements",
         "daski_buy_outcome",
+        "daski_call_free_skill",
         "daski_get_payment_challenge",
         "daski_get_setup_guide",
         "daski_list_my_orders",
