@@ -111,6 +111,23 @@
           "name": "Get Pricing",
           "description": "Current analysis prices. Free; call the provider directly.",
           "documentationUrl": "https://provider.example/skills/get-pricing.md"
+        },
+        {
+          "skillId": "check-sample-photo",
+          "name": "Check Sample Photo",
+          "description": "Check a photo of a sample before you send it. Free; call the provider directly.\nGive an HTTPS link in photoUrl, or upload the file and use the returned input.",
+          "documentationUrl": "https://provider.example/skills/check-sample-photo.md",
+          "fileInputs": [
+            {
+              "field": "photoUrl",
+              "mediaTypes": [
+                "image/jpeg",
+                "image/png"
+              ],
+              "maxBytes": 10485760,
+              "uploadUrl": "https://provider.example/files/lab-analysis/check-sample-photo/photoUrl"
+            }
+          ]
         }
       ],
       "freshness": {

@@ -5,6 +5,7 @@ import {
   compileClosedResponseSchema,
 } from "../standardRail/schema.js";
 import type {
+  FreeSkillFileInput,
   ProviderServiceCard,
   PublishedSkillContract,
   SupplementarySkillPresentation,
@@ -227,14 +228,68 @@ function parseSkill(
 }
 
 const SUPPLEMENTARY_SKILL_LIMIT = 128;
+const FILE_INPUT_KEYS = ["field", "mediaTypes", "maxBytes", "uploadUrl"] as const;
+const FILE_INPUT_LIMIT = 4;
+const FILE_INPUT_MEDIA_TYPE_LIMIT = 16;
+const FILE_INPUT_MAX_BYTES = 104_857_600; // 100 MB
+const FILE_INPUT_FIELD = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
+// An RFC 6838 type/subtype in lowercase, without parameters or wildcards.
+const FILE_INPUT_MEDIA_TYPE =
+  /^[a-z0-9][a-z0-9!#$&^_.+-]{0,126}\/[a-z0-9][a-z0-9!#$&^_.+-]{0,126}$/;
+
+// A free skill's file-input declaration: 1 to 4 closed entries with distinct
+// fields, each naming the media types and size its upload route accepts and an
+// upload address on the card's own origin. Any defect voids the whole
+// declaration; the caller then leaves it out and keeps the skill.
+function parseFileInputs(value: unknown, cardOrigin: string): FreeSkillFileInput[] {
+  if (!Array.isArray(value) || value.length < 1 || value.length > FILE_INPUT_LIMIT) {
+    throw new Error("file inputs are invalid");
+  }
+  const fields = new Set<string>();
+  return value.map((raw) => {
+    const entry = record(raw, "file input");
+    if (
+      Object.keys(entry).length !== FILE_INPUT_KEYS.length ||
+      FILE_INPUT_KEYS.some((key) => !Object.hasOwn(entry, key))
+    ) throw new Error("file input fields are invalid");
+    const { field, mediaTypes, maxBytes } = entry;
+    if (typeof field !== "string" || !FILE_INPUT_FIELD.test(field) || fields.has(field)) {
+      throw new Error("file input field is invalid");
+    }
+    fields.add(field);
+    if (
+      !Array.isArray(mediaTypes) || mediaTypes.length < 1 ||
+      mediaTypes.length > FILE_INPUT_MEDIA_TYPE_LIMIT ||
+      mediaTypes.some((item) => typeof item !== "string" || !FILE_INPUT_MEDIA_TYPE.test(item))
+    ) throw new Error("file input media types are invalid");
+    if (
+      !Number.isSafeInteger(maxBytes) || (maxBytes as number) < 1 ||
+      (maxBytes as number) > FILE_INPUT_MAX_BYTES
+    ) throw new Error("file input size limit is invalid");
+    // An empty fragment parses to an empty hash and would be kept with its
+    // "#": refuse the character itself.
+    if (typeof entry.uploadUrl !== "string" || entry.uploadUrl.includes("#")) {
+      throw new Error("file upload URL is invalid");
+    }
+    return {
+      field,
+      mediaTypes: [...mediaTypes] as string[],
+      maxBytes: maxBytes as number,
+      uploadUrl: sameOriginUrl(entry.uploadUrl, "file upload URL", cardOrigin),
+    };
+  });
+}
 
 // The card's other skills, for display: those its A2A skill list presents
 // that are not registered listings. Lenient by design: a malformed entry is
 // left out and never fails the card, because none of it binds commerce.
+// An open free skill may also declare file inputs (`fileInputs` in its Daski
+// v1 metadata); a malformed declaration is left out and the skill is kept.
 export function parseSupplementarySkills(
   card: Record<string, unknown>,
   serviceExtension: Record<string, unknown>,
   registered: ReadonlySet<string>,
+  cardOrigin: string,
 ): SupplementarySkillPresentation[] {
   const a2aSkills = Array.isArray(card.skills) ? card.skills : [];
   const daski = serviceExtension.skills && typeof serviceExtension.skills === "object" &&
@@ -268,6 +323,17 @@ export function parseSupplementarySkills(
           ? meta.assetType
           : null,
       };
+      // Only when declared: an entry without the key hashes as it always has.
+      if (
+        entry.access === "open-free-a2a" && entry.paymentRequired === false &&
+        meta.fileInputs !== undefined
+      ) {
+        try {
+          entry.fileInputs = parseFileInputs(meta.fileInputs, cardOrigin);
+        } catch {
+          // A malformed declaration is left out; the skill is still listed.
+        }
+      }
       canonicalHash(entry); // The stored card is hashed: drop what cannot be.
       seen.add(skillId);
       found.push(entry);
@@ -443,6 +509,7 @@ export function parseProviderServiceCard(
       card,
       serviceExtension,
       new Set(skills.map((skill) => skill.skillId)),
+      cardOrigin,
     ),
   };
 }

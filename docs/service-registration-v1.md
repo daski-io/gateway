@@ -182,6 +182,44 @@ Normal card revisions retain the on-chain service version and `serviceId`.
 A deliberate ServiceRegistry version change creates a distinct service
 identity, listing keys, and splitters.
 
+### Free skill file inputs
+
+Skills the card's A2A skill list presents that are not registered listings are
+kept for display only, outside every hashed contract: owner actions and free
+skills. Their Daski v1 metadata, `extensions["https://daski.io/a2a/v1"].skills[<skillId>]`,
+gives `access`, `paymentRequired` and `assetType`. A malformed entry is left
+out and never fails the card.
+
+An open free skill (`access: "open-free-a2a"`, `paymentRequired: false`) may
+also declare `fileInputs`: input fields that take an HTTPS link to a file and
+also accept the file itself, uploaded to the provider.
+
+```json
+"fileInputs": [{
+  "field": "logoUrl",
+  "mediaTypes": ["image/png", "image/jpeg", "image/svg+xml"],
+  "maxBytes": 20971520,
+  "uploadUrl": "https://provider.example/files/print-shop/preview-print/logoUrl"
+}]
+```
+
+- 1 to 4 entries, each exactly these four keys, with distinct `field` values.
+- `field` matches `^[A-Za-z][A-Za-z0-9_]{0,63}$`.
+- `mediaTypes`: 1 to 16 lowercase `type/subtype` values, without parameters
+  or wildcards.
+- `maxBytes`: an integer from 1 to 104,857,600 (100 MB).
+- `uploadUrl`: HTTPS on the card's own origin, without credentials or a
+  fragment (no `#` at all, even an empty one). The gateway keeps it in
+  normalized form.
+
+A declaration that breaks any rule is left out whole and the skill is still
+listed; one on any other skill is ignored. The gateway publishes a valid
+declaration as `freeSkills[].fileInputs` in `/public/v3/services` and the
+detail view, and leaves the key out when there is none, so a card that
+declares none is stored exactly as before. The gateway never receives the
+file: a client sends the file's bytes to `uploadUrl` and merges the input
+fragment the provider returns into the skill input in place of `field`.
+
 ## Visibility and refresh
 
 A successfully activated Base Sepolia registration defaults visible. A Base

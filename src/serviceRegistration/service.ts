@@ -222,7 +222,7 @@ function ownerActionsView(
 
 // Free skills the provider serves on its own A2A endpoint, outside gateway
 // commerce: the card's open free skills that are neither listings nor owner
-// actions.
+// actions. `fileInputs` appears only on a skill whose card declares it.
 function freeSkillsView(
   record: StoredRegistration,
   ownerActionIds: ReadonlySet<string>,
@@ -237,6 +237,7 @@ function freeSkillsView(
       name: item.name,
       description: item.description,
       documentationUrl: item.documentationUrl,
+      ...(item.fileInputs ? { fileInputs: item.fileInputs } : {}),
     }));
 }
 

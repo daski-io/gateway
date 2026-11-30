@@ -127,6 +127,7 @@ describe("standard rail metadata", () => {
     expect(mcp.tools).toContain("daski_get_setup_guide");
     expect(mcp.tools).toContain("daski_get_order_access");
     expect(mcp.tools).toContain("daski_get_outcome_requirements");
+    expect(mcp.tools).toContain("daski_call_free_skill");
     expect(mcp.skills.setup).toBe("https://website.example/skills/setup.md");
     expect(mcp.steadyStatePrompt).toBe("Use Daski to [your task].");
     // The pinned buyer CLI is machine-readable so `daski doctor` can compare
