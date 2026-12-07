@@ -78,6 +78,37 @@ answer. The empty 503 is the deliberate ambiguous answer for a dispatch whose
 admission is uncertain; the no-claim 404 is reserved for an authoritative
 lookup that finds no claim for the order.
 
+## Optional: status reuse v1
+
+The vectors here describe a provider without status reuse, and every starter
+stays correct without it. A provider may opt in to save a signature on every
+dispatch status poll. It then sends the header `daski-status-reuse: 1` on every
+200 answer of its dispatch status handler, which promises both:
+
+- it accepts a `DispatchStatusQueryV1` whose `validBefore` is up to 31 days
+  (2,678,400 seconds) ahead, and, where it checks the question's age, whose
+  `issuedAt` is up to 31 days old; every other check is unchanged;
+- for a question valid more than 120 seconds ahead, while the answer is
+  unchanged apart from `operations.observedAt`, it may return the answer it
+  signed earlier, byte for byte, without signing again.
+
+After an answer with the header, the gateway signs one question per order,
+valid 30 days, and sends it again until about an hour before it expires. For
+those questions it accepts an observation of any age that is not in the future.
+It still ignores a lower revision or an earlier observation, and refuses
+different content under a stored revision. An answer older than the stored
+observation moves no order between `DISPATCHED` and `INPUT_REQUIRED`.
+
+If such a question gets a 4xx other than the no-claim 404, a 409 or a 429,
+the gateway asks once more at once with a fresh 60-second question. If that is
+accepted, the order's next read signs a new long-lived question. An answer
+without the header returns the gateway to fresh questions for that provider.
+
+Only a gateway that sends a long-lived question accepts a repeated answer, so a
+provider must sign afresh for any question valid 120 seconds or less. Status
+answers must not be served from an HTTP cache: a long-lived question repeats
+the same request body.
+
 ## Requests a provider must refuse
 
 `envelope-negatives.json` holds requests built from the real ones with one

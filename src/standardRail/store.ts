@@ -14,7 +14,7 @@ import type {
 import type { SignedEnvelope, StandardListing, StandardRailManifest } from "./types.js";
 import { canonicalHash } from "./canonical.js";
 import { parseStandardRailReceiptV2 } from "./wireContracts.js";
-import { loadOperations, persistOperations, type TerminalEvidence } from "./operationsStore.js";
+import { loadOperations, persistOperations, type ObserveOptions, type TerminalEvidence } from "./operationsStore.js";
 
 const bytes = (value: Hex): Buffer => Buffer.from(value.slice(2), "hex");
 const hex = (value: Buffer | null): Hex | null =>
@@ -165,8 +165,8 @@ export class StandardRailStore {
     await this.pool.query("UPDATE standard_order_operations SET last_poll_at=now() WHERE order_id=$1", [orderId]);
   }
 
-  persistOperations(orderId: string, operations: unknown, terminal: TerminalEvidence | null) {
-    return persistOperations(this.pool, orderId, operations, terminal);
+  persistOperations(orderId: string, operations: unknown, terminal: TerminalEvidence | null, options: ObserveOptions = {}) {
+    return persistOperations(this.pool, orderId, operations, terminal, options);
   }
 
   async loadReceipt(orderId: string): Promise<SignedEnvelope<StandardRailReceiptV2, 2> | null> {

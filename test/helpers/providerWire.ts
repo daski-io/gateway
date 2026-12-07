@@ -15,6 +15,7 @@ import { getIntakeRequirements } from "../../src/standardRail/intake.js";
 import {
   nextObservation,
   observeOperations,
+  type ObserveOptions,
   type StoredObservation,
   type TerminalEvidence,
 } from "../../src/standardRail/operationsStore.js";
@@ -525,14 +526,17 @@ export async function driveIntake(args: {
 /** Provider operations the gateway keeps for one order, under the gateway's own rules. */
 export interface OperationsLedger {
   stored: StoredObservation | null;
-  persistOperations(orderId: string, operations: unknown, terminal: TerminalEvidence | null): Promise<void>;
+  persistOperations(orderId: string, operations: unknown, terminal: TerminalEvidence | null,
+    options?: ObserveOptions): Promise<"stored" | "ignored">;
 }
 export function operationsLedger(stored: StoredObservation | null = null): OperationsLedger {
   const ledger: OperationsLedger = {
     stored,
-    async persistOperations(_orderId, input, terminal) {
-      const next = nextObservation(ledger.stored, observeOperations(input), terminal);
-      if (next) ledger.stored = next;
+    async persistOperations(_orderId, input, terminal, options = {}) {
+      const next = nextObservation(ledger.stored, observeOperations(input, Math.floor(Date.now() / 1_000), options), terminal);
+      if (!next) return "ignored";
+      ledger.stored = next;
+      return "stored";
     },
   };
   return ledger;

@@ -23,6 +23,12 @@ import type {
 import { buildStandardEvidenceBundleV2 } from "./wireContracts.js";
 import { operationsSchema } from "./operationsSchema.js";
 import { providerSignatureAccepted, type ProviderAgentWallets } from "./providerAuthority.js";
+import {
+  FRESH_STATUS_QUERY_SECONDS,
+  REUSABLE_STATUS_QUERY_SECONDS,
+  STATUS_REUSE_HEADER,
+  StatusQueryReuse,
+} from "./statusReuse.js";
 
 const ZERO_HASH = `0x${"00".repeat(32)}` as Hex;
 // A dispatch envelope the provider could still be accepting is never replaced:
@@ -45,6 +51,16 @@ export class ProviderDispatchStatusUnavailable extends Error {
   constructor(cause?: unknown) {
     super("PROVIDER_DISPATCH_STATUS_UNAVAILABLE", { cause });
   }
+}
+
+/**
+ * A status answer and whether the provider may have repeated an answer it
+ * signed earlier: only for a long-lived question, and only when this answer
+ * carries the reuse header.
+ */
+interface DispatchStatusRead {
+  value: unknown;
+  reusedAnswerAllowed: boolean;
 }
 
 type ProviderFetch = (
@@ -80,6 +96,7 @@ export class StandardProviderDispatch {
     private readonly providerFetch: ProviderFetch,
     private readonly railProfileHash: Hex,
     private readonly providerWallets: ProviderAgentWallets,
+    private readonly statusReuse = new StatusQueryReuse(),
   ) {}
 
   async dispatch(
@@ -242,12 +259,12 @@ export class StandardProviderDispatch {
     }
     if (!mayInvokeProvider) {
       try {
-        const response = await this.queryProviderDispatchStatus(
+        const status = await this.queryProviderDispatchStatus(
           listing,
           order.orderId,
           dispatchHash,
         );
-        return await this.applyDispatchResponse(order, listing, dispatchHash, response);
+        return await this.applyDispatchResponse(order, listing, dispatchHash, status.value, status.reusedAnswerAllowed);
       } catch (error) {
         // A provider holding no record of an ambiguous dispatch whose envelope
         // can no longer be accepted never accepted it. Retry it with a fresh
@@ -332,17 +349,19 @@ export class StandardProviderDispatch {
     listing: StandardListing,
     dispatchHash: Hex,
   ): Promise<StandardOrderRecord> {
-    const response = await this.queryProviderDispatchStatus(listing, order.orderId, dispatchHash);
-    return this.applyDispatchResponse(order, listing, dispatchHash, response);
+    const status = await this.queryProviderDispatchStatus(listing, order.orderId, dispatchHash);
+    return this.applyDispatchResponse(order, listing, dispatchHash, status.value, status.reusedAnswerAllowed);
   }
 
-  private async queryProviderDispatchStatus(
+  private async signStatusQuery(
     listing: StandardListing,
     orderId: string,
     dispatchHash: Hex,
-  ): Promise<unknown> {
+    lifetimeSeconds: number,
+  ): Promise<SignedEnvelope<DispatchStatusQueryV1>> {
     const now = Math.floor(Date.now() / 1_000);
-    const query = await signEnvelope<DispatchStatusQueryV1>({
+    const validBefore = now + lifetimeSeconds;
+    return signEnvelope<DispatchStatusQueryV1>({
       artifactType: "DispatchStatusQueryV1",
       environment: this.railConfig.environment,
       chainId: this.appConfig.chainId,
@@ -350,9 +369,45 @@ export class StandardProviderDispatch {
       signerKeyId: "gateway-dispatch",
       account: this.railConfig.signers.artifact("gateway-dispatch").account,
       issuedAt: now,
-      validBefore: now + 60,
-      payload: { orderId, dispatchHash, issuedAt: now, validBefore: now + 60 },
+      validBefore,
+      payload: { orderId, dispatchHash, issuedAt: now, validBefore },
     });
+  }
+
+  /**
+   * The question for this read. A provider that accepts long-lived questions
+   * (status reuse v1) gets one per order, signed once and sent again until it
+   * nears expiry; any other provider gets a fresh 60-second question.
+   */
+  private async statusQuery(
+    listing: StandardListing,
+    orderId: string,
+    dispatchHash: Hex,
+    fresh: boolean,
+  ): Promise<{ query: SignedEnvelope<DispatchStatusQueryV1>; longLived: boolean }> {
+    const audience = listing.providerControlProfile.payload.providerAudience;
+    if (fresh || !this.statusReuse.supports(audience)) {
+      return {
+        query: await this.signStatusQuery(listing, orderId, dispatchHash, FRESH_STATUS_QUERY_SECONDS),
+        longLived: false,
+      };
+    }
+    const now = Math.floor(Date.now() / 1_000);
+    const stored = this.statusReuse.reusable(audience, orderId, dispatchHash, now);
+    if (stored) return { query: stored, longLived: true };
+    const query = await this.signStatusQuery(listing, orderId, dispatchHash, REUSABLE_STATUS_QUERY_SECONDS);
+    this.statusReuse.remember(audience, orderId, dispatchHash, query);
+    return { query, longLived: true };
+  }
+
+  private async queryProviderDispatchStatus(
+    listing: StandardListing,
+    orderId: string,
+    dispatchHash: Hex,
+    fresh = false,
+  ): Promise<DispatchStatusRead> {
+    const audience = listing.providerControlProfile.payload.providerAudience;
+    const { query, longLived } = await this.statusQuery(listing, orderId, dispatchHash, fresh);
     const response = await this.providerFetch(
       listing,
       listing.providerControlProfile.payload.dispatchStatusUrl,
@@ -374,6 +429,7 @@ export class StandardProviderDispatch {
       // (validator): those, an edge page, another status or a malformed body
       // leave the dispatch unknown, so a passing provider fault never drops a
       // claim it accepted.
+      let noClaim: unknown = null;
       if (response.status === 404) {
         const body = await readBoundedJsonResponse(
           response,
@@ -382,19 +438,38 @@ export class StandardProviderDispatch {
         if (body && typeof body === "object" && !Array.isArray(body) &&
             "error" in body && body.error !== null && body.error !== undefined &&
             (body as { reason?: unknown }).reason === "outcome_policy") {
-          const { error, reason } = body as { error: unknown; reason?: unknown };
-          throw new ProviderDispatchUnknown(404, { source: "dispatch_status", error, reason: reason ?? null });
+          noClaim = body;
         }
       } else {
         await discardResponseBody(response);
       }
+      if (noClaim) {
+        const { error, reason } = noClaim as { error: unknown; reason?: unknown };
+        throw new ProviderDispatchUnknown(404, { source: "dispatch_status", error, reason: reason ?? null });
+      }
+      // A refused long-lived question may be the question's fault (a provider
+      // rolled back to 120-second questions) or the provider's own (its
+      // internal errors share the 404): ask again at once, once, with a
+      // fresh question. An accepted fresh question shows the long-lived one
+      // was refused for itself, so it is signed anew next time; that answer's
+      // header then says whether the provider still reuses. A fresh question
+      // refused too leaves the question and the provider's reuse as they were.
+      if (longLived && response.status >= 400 && response.status < 500 &&
+          response.status !== 409 && response.status !== 429) {
+        const answer = await this.queryProviderDispatchStatus(listing, orderId, dispatchHash, true);
+        this.statusReuse.drop(audience, orderId, dispatchHash);
+        return answer;
+      }
       if (response.status === 409) throw new Error("PROVIDER_DISPATCH_STATUS_UNAVAILABLE");
       throw new ProviderDispatchStatusUnavailable();
     }
-    return readBoundedJsonResponse(
+    const header = response.headers.get(STATUS_REUSE_HEADER);
+    const value = await readBoundedJsonResponse(
       response,
       listing.providerControlProfile.payload.maxResponseBytes,
     ).catch((error: unknown) => { throw new ProviderDispatchStatusUnavailable(error); });
+    this.statusReuse.learn(audience, header);
+    return { value, reusedAnswerAllowed: longLived && header?.trim() === "1" };
   }
 
   /**
@@ -406,7 +481,7 @@ export class StandardProviderDispatch {
     Promise<{ taskId: string; state: string } | null> {
     let value: unknown;
     try {
-      value = await this.queryProviderDispatchStatus(listing, orderId, dispatchHash);
+      value = (await this.queryProviderDispatchStatus(listing, orderId, dispatchHash)).value;
     } catch (error) {
       if (error instanceof ProviderDispatchUnknown) return null;
       throw error;
@@ -421,7 +496,7 @@ export class StandardProviderDispatch {
     listing: StandardListing,
     dispatchHash: Hex,
   ): Promise<string> {
-    const value = await this.queryProviderDispatchStatus(listing, order.orderId, dispatchHash);
+    const { value } = await this.queryProviderDispatchStatus(listing, order.orderId, dispatchHash);
     const { body } = await this.validateDispatchResponse(listing, dispatchHash, value);
     if (!order.providerTaskId || body.taskId !== order.providerTaskId) {
       throw new Error("provider_dispatch_task_binding_invalid");
@@ -541,13 +616,20 @@ export class StandardProviderDispatch {
     listing: StandardListing,
     dispatchHash: Hex,
     value: unknown,
+    reusedAnswerAllowed = false,
   ): Promise<StandardOrderRecord> {
     const { body, responseHash, terminal } = await this.validateDispatchResponse(listing, dispatchHash, value);
     if (initial.providerTaskId && initial.providerTaskId !== body.taskId) {
       throw new Error("provider_dispatch_task_binding_invalid");
     }
     const evidence = terminal ? await this.terminalEvidence(listing, dispatchHash, body) : null;
-    await this.store.persistOperations(initial.orderId, body.operations, evidence);
+    const observation: "stored" | "ignored" | undefined =
+      await this.store.persistOperations(initial.orderId, body.operations, evidence, { reusedAnswerAllowed });
+    // An answer observed before the stored one is no newer than the state the
+    // gateway already applied: it moves no order between DISPATCHED and
+    // INPUT_REQUIRED. Status reuse lifts the age limit that used to bound
+    // such a replay.
+    const current = observation !== "ignored";
     await this.journal.resolveDispatch(initial.orderId, body.taskId, responseHash, dispatchHash);
     let order = initial;
     if (["DISPATCH_STARTED", "DISPATCH_AMBIGUOUS"].includes(order.state)) {
@@ -561,7 +643,7 @@ export class StandardProviderDispatch {
       throw new Error("provider_dispatch_task_binding_invalid");
     }
     if (body.state === "input-required" && order.state === "DISPATCHED") {
-      order = await this.store.transition(
+      if (current) order = await this.store.transition(
         order,
         "INPUT_REQUIRED",
         "provider_pre_execute_hold",
@@ -570,7 +652,7 @@ export class StandardProviderDispatch {
       ["dispatching", "submitted", "working"].includes(String(body.state)) &&
       order.state === "INPUT_REQUIRED"
     ) {
-      order = await this.store.transition(
+      if (current) order = await this.store.transition(
         order,
         "DISPATCHED",
         "provider_input_accepted",
