@@ -70,8 +70,8 @@ describe("payer-bound drafts and durable provider observations", () => {
       const stored = await pool.query("SELECT safe_projection::text FROM standard_order_operations WHERE order_id=$1",[fresh.order.orderId]);
       expect(stored.rows[0].safe_projection).not.toContain("private.example");
       // Concurrent reads can arrive out of order: an older signed observation is ignored, never an error.
-      await expect(store.persistOperations(fresh.order.orderId,{ ...view,revision:0 },null)).resolves.toBeUndefined();
-      await expect(store.persistOperations(fresh.order.orderId,{ ...view,observedAt:view.observedAt-1 },null)).resolves.toBeUndefined();
+      await expect(store.persistOperations(fresh.order.orderId,{ ...view,revision:0 },null)).resolves.toBe("ignored");
+      await expect(store.persistOperations(fresh.order.orderId,{ ...view,observedAt:view.observedAt-1 },null)).resolves.toBe("ignored");
       expect((await store.loadOperations(fresh.order.orderId))?.operations).toMatchObject({ revision:1,observedAt:view.observedAt });
       await expect(store.persistOperations(fresh.order.orderId,{ ...view,support:{ reviewId:"r",status:"open",
         lastAcceptedRequest:{ requestId:"r1",messageId:"m1",acceptedAt:now() } } },null)).rejects.toThrow("revision_conflict");
@@ -120,6 +120,53 @@ describe("payer-bound drafts and durable provider observations", () => {
       await bootstrap.end();
     }
   },60_000);
+
+  it("counts a repeated answer under status reuse as a verified read, and only that", async () => {
+    const schema = `gateway_reuse_${randomUUID().replaceAll("-", "")}`;
+    const bootstrap = createPool({ connectionString: databaseUrl, max: 1 });
+    await bootstrap.query(`CREATE SCHEMA "${schema}"`);
+    const pool = createPool({ connectionString: databaseUrl, searchPath: `${schema},public`, max: 2 });
+    try {
+      await runMigrations(pool);
+      const store = new StandardRailStore(pool);
+      const { order } = await store.createDraft(draft());
+      const view = observation();
+      const age = (seconds: number) => pool.query(
+        `UPDATE standard_order_operations SET refreshed_at=now()-($2::text || ' seconds')::interval WHERE order_id=$1`,
+        [order.orderId, seconds]);
+      const verifiedAt = async () => (await store.loadOperations(order.orderId))!.verifiedAt;
+      const observedAt = async () => (await store.loadOperations(order.orderId))!.operations.observedAt;
+
+      await expect(store.persistOperations(order.orderId, view, null)).resolves.toBe("stored");
+      // The same content, stamped earlier than the stored observation.
+      const earlier = { ...view, observedAt: view.observedAt - 120 };
+      await age(3_600);
+      await expect(store.persistOperations(order.orderId, earlier, null)).resolves.toBe("ignored");
+      expect(await verifiedAt()).toBeLessThan(now() - 3_000);
+      await expect(store.persistOperations(order.orderId, earlier, null, { reusedAnswerAllowed: true }))
+        .resolves.toBe("ignored");
+      expect(await verifiedAt()).toBeGreaterThanOrEqual(now() - 5);
+      expect(await observedAt()).toBe(view.observedAt);
+
+      // A repeated answer may be days old; an older revision still changes nothing.
+      await age(3_600);
+      const old = { ...view, observedAt: view.observedAt - 86_400 };
+      await expect(store.persistOperations(order.orderId, old, null)).rejects.toThrow("observation_stale");
+      await expect(store.persistOperations(order.orderId, old, null, { reusedAnswerAllowed: true })).resolves.toBe("ignored");
+      expect(await verifiedAt()).toBeGreaterThanOrEqual(now() - 5);
+      await age(3_600);
+      await expect(store.persistOperations(order.orderId, { ...old, revision: 0 }, null, { reusedAnswerAllowed: true }))
+        .resolves.toBe("ignored");
+      expect(await verifiedAt()).toBeLessThan(now() - 3_000);
+      // Different content under the stored revision is still equivocation.
+      await expect(store.persistOperations(order.orderId, { ...earlier, fulfillment: null }, null,
+        { reusedAnswerAllowed: true })).rejects.toThrow("revision_conflict");
+    } finally {
+      await pool.end();
+      await bootstrap.query(`DROP SCHEMA "${schema}" CASCADE`);
+      await bootstrap.end();
+    }
+  }, 60_000);
 
   it("pauses only admitted waits, reports stale progress, and never adds replayed wait time twice", () => {
     const view=observation();

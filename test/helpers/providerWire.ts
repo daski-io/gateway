@@ -527,14 +527,16 @@ export async function driveIntake(args: {
 export interface OperationsLedger {
   stored: StoredObservation | null;
   persistOperations(orderId: string, operations: unknown, terminal: TerminalEvidence | null,
-    options?: ObserveOptions): Promise<void>;
+    options?: ObserveOptions): Promise<"stored" | "ignored">;
 }
 export function operationsLedger(stored: StoredObservation | null = null): OperationsLedger {
   const ledger: OperationsLedger = {
     stored,
     async persistOperations(_orderId, input, terminal, options = {}) {
       const next = nextObservation(ledger.stored, observeOperations(input, Math.floor(Date.now() / 1_000), options), terminal);
-      if (next) ledger.stored = next;
+      if (!next) return "ignored";
+      ledger.stored = next;
+      return "stored";
     },
   };
   return ledger;

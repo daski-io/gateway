@@ -94,13 +94,20 @@ dispatch status poll. It then sends the header `daski-status-reuse: 1` on every
 
 After an answer with the header, the gateway signs one question per order,
 valid 30 days, and sends it again until about an hour before it expires. For
-those questions it accepts an observation of any age that is not in the future,
-and it still refuses a lower revision or different content under a stored
-revision. A 4xx other than the no-claim 404 or a 429 to such a question returns
-the gateway to fresh 60-second questions for that provider. An answer without
-the header does the same. Only a gateway that sends a long-lived question
-accepts a repeated answer, so a provider must sign afresh for any question
-valid 120 seconds or less.
+those questions it accepts an observation of any age that is not in the future.
+It still ignores a lower revision or an earlier observation, and refuses
+different content under a stored revision. An answer older than the stored
+observation moves no order between `DISPATCHED` and `INPUT_REQUIRED`.
+
+If such a question gets a 4xx other than the no-claim 404, a 409 or a 429,
+the gateway asks once more at once with a fresh 60-second question. If that is
+accepted, the order's next read signs a new long-lived question. An answer
+without the header returns the gateway to fresh questions for that provider.
+
+Only a gateway that sends a long-lived question accepts a repeated answer, so a
+provider must sign afresh for any question valid 120 seconds or less. Status
+answers must not be served from an HTTP cache: a long-lived question repeats
+the same request body.
 
 ## Requests a provider must refuse
 

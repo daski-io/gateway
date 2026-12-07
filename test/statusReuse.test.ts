@@ -48,8 +48,8 @@ function listing(audience = AUDIENCE): StandardListing {
   } as unknown as StandardListing;
 }
 
-function order(): StandardOrderRecord {
-  return { orderId: "order-1", state: "DISPATCHED", providerTaskId: TASK_ID } as unknown as StandardOrderRecord;
+function order(orderId = "order-1", state: StandardOrderRecord["state"] = "DISPATCHED"): StandardOrderRecord {
+  return { orderId, state, providerTaskId: TASK_ID } as unknown as StandardOrderRecord;
 }
 
 function view(observedAt: number, revision = 0) {
@@ -75,6 +75,8 @@ interface Harness {
   dispatcher: StandardProviderDispatch;
   queries: Query[];
   persisted: Array<{ operations: unknown; options: unknown }>;
+  transitions: string[];
+  observation: "stored" | "ignored";
   respond: (query: Query) => Response | Promise<Response>;
 }
 
@@ -82,6 +84,8 @@ function harness(): Harness {
   const h = {
     queries: [] as Query[],
     persisted: [] as Array<{ operations: unknown; options: unknown }>,
+    transitions: [] as string[],
+    observation: "stored",
     respond: (_query: Query): Response | Promise<Response> => new Response(null, { status: 503 }),
   } as Harness;
   h.dispatcher = new StandardProviderDispatch(
@@ -91,8 +95,12 @@ function harness(): Harness {
     {
       persistOperations: async (_orderId: string, operations: unknown, _terminal: unknown, options: unknown) => {
         h.persisted.push({ operations, options });
+        return h.observation;
       },
-      transition: async (value: StandardOrderRecord, state: StandardOrderRecord["state"]) => ({ ...value, state }),
+      transition: async (value: StandardOrderRecord, state: StandardOrderRecord["state"]) => {
+        h.transitions.push(state);
+        return { ...value, state };
+      },
     } as never,
     async (_listing: StandardListing, _url: string, init: RequestInit) => {
       const query = (JSON.parse(String(init.body)) as { query: Query }).query;
@@ -217,6 +225,80 @@ describe("dispatch status reads with status reuse", () => {
     expect(h.queries.map(lifetime)).toEqual([60, REUSABLE_STATUS_QUERY_SECONDS, 60]);
   });
 
+  it("retries one refused order once with a fresh question and keeps the others' reuse", async () => {
+    const h = harness();
+    h.respond = async () => reply(200, await answer(Math.floor(Date.now() / 1_000)), true);
+    await h.dispatcher.reconcile(order("order-1"), listing(), DISPATCH_HASH);
+    at(T0 + 10);
+    await h.dispatcher.reconcile(order("order-1"), listing(), DISPATCH_HASH);
+    await h.dispatcher.reconcile(order("order-2"), listing(), DISPATCH_HASH);
+    const [order1, order2] = [h.queries[1]!, h.queries[2]!];
+
+    // order-1's long-lived question is refused (an internal error shares the
+    // 404); a fresh one is accepted with the header.
+    at(T0 + 20);
+    h.respond = async (query) => query.payload.orderId === "order-1" && lifetime(query) > FRESH_STATUS_QUERY_SECONDS
+      ? reply(404, { error: "dispatch_status_unavailable", reason: "validator" }, false)
+      : reply(200, await answer(Math.floor(Date.now() / 1_000)), true);
+    await h.dispatcher.reconcile(order("order-1"), listing(), DISPATCH_HASH);
+    expect(lifetime(h.queries[3]!)).toBe(REUSABLE_STATUS_QUERY_SECONDS);
+    expect(lifetime(h.queries[4]!)).toBe(FRESH_STATUS_QUERY_SECONDS);
+
+    at(T0 + 30);
+    h.respond = async () => reply(200, await answer(Math.floor(Date.now() / 1_000)), true);
+    await h.dispatcher.reconcile(order("order-2"), listing(), DISPATCH_HASH);
+    await h.dispatcher.reconcile(order("order-1"), listing(), DISPATCH_HASH);
+    expect(h.queries[5]).toEqual(order2);
+    expect(lifetime(h.queries[6]!)).toBe(REUSABLE_STATUS_QUERY_SECONDS);
+    expect(h.queries[6]).not.toEqual(order1);
+  });
+
+  it("keeps the question and the provider's reuse when the fresh retry fails too", async () => {
+    const h = harness();
+    h.respond = async () => reply(200, await answer(Math.floor(Date.now() / 1_000)), true);
+    await h.dispatcher.reconcile(order(), listing(), DISPATCH_HASH);
+    at(T0 + 10);
+    await h.dispatcher.reconcile(order(), listing(), DISPATCH_HASH);
+    const longLived = h.queries[1]!;
+
+    at(T0 + 20);
+    h.respond = () => reply(404, { error: "dispatch_status_unavailable", reason: "validator" }, false);
+    await expect(h.dispatcher.reconcile(order(), listing(), DISPATCH_HASH)).rejects.toThrow("PROVIDER_DISPATCH_STATUS_UNAVAILABLE");
+    expect(h.queries.slice(2).map(lifetime)).toEqual([REUSABLE_STATUS_QUERY_SECONDS, FRESH_STATUS_QUERY_SECONDS]);
+
+    at(T0 + 30);
+    h.respond = async () => reply(200, await answer(Math.floor(Date.now() / 1_000)), true);
+    await h.dispatcher.reconcile(order(), listing(), DISPATCH_HASH);
+    expect(h.queries[4]).toEqual(longLived);
+  });
+
+  it("forgets reuse when a long-lived question gets an answer without the header", async () => {
+    const h = harness();
+    h.respond = async () => reply(200, await answer(Math.floor(Date.now() / 1_000)), true);
+    await h.dispatcher.reconcile(order(), listing(), DISPATCH_HASH);
+    at(T0 + 10);
+    h.respond = async () => reply(200, await answer(T0 - 600), false);
+    await expect(h.dispatcher.reconcile(order(), listing(), DISPATCH_HASH)).resolves.toBeDefined();
+    expect(h.persisted.at(-1)?.options).toEqual({ reusedAnswerAllowed: false });
+    at(T0 + 20);
+    h.respond = async () => reply(200, await answer(Math.floor(Date.now() / 1_000)), false);
+    await h.dispatcher.reconcile(order(), listing(), DISPATCH_HASH);
+    expect(h.queries.map(lifetime)).toEqual([60, REUSABLE_STATUS_QUERY_SECONDS, 60]);
+  });
+
+  it("moves no order between DISPATCHED and INPUT_REQUIRED on an ignored older observation", async () => {
+    const h = harness();
+    h.observation = "ignored";
+    h.respond = async () => reply(200, await answer(Math.floor(Date.now() / 1_000), "input-required"), true);
+    await h.dispatcher.reconcile(order(), listing(), DISPATCH_HASH);
+    h.respond = async () => reply(200, await answer(Math.floor(Date.now() / 1_000), "working"), true);
+    await h.dispatcher.reconcile(order("order-1", "INPUT_REQUIRED"), listing(), DISPATCH_HASH);
+    expect(h.transitions).toEqual([]);
+    h.observation = "stored";
+    await h.dispatcher.reconcile(order("order-1", "INPUT_REQUIRED"), listing(), DISPATCH_HASH);
+    expect(h.transitions).toEqual(["DISPATCHED"]);
+  });
+
   it("asks again at once with a fresh question when a long-lived one is refused", async () => {
     for (const refusal of [
       () => reply(404, { error: "dispatch_status_unavailable", reason: "envelope_lifetime" }, false),
@@ -239,9 +321,10 @@ describe("dispatch status reads with status reuse", () => {
     }
   });
 
-  it("does not retry a long-lived question on a no-claim answer, a rate limit or an outage", async () => {
+  it("does not retry a long-lived question on a no-claim answer, a conflict, a rate limit or an outage", async () => {
     for (const [response, outcome] of [
       [() => reply(404, { error: "dispatch_status_unavailable", reason: "outcome_policy" }, false), "noClaim"],
+      [() => reply(409, { error: "dispatch_conflict" }, false), "error"],
       [() => reply(429, { error: "rate_limit_exceeded" }, false), "error"],
       [() => new Response(null, { status: 503 }), "error"],
     ] as const) {

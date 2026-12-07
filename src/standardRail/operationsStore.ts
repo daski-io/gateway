@@ -120,10 +120,15 @@ export function nextObservation(
   };
 }
 
-/** Called only after outer signature, task binding and terminal signature verification. */
+/**
+ * Called only after outer signature, task binding and terminal signature
+ * verification. "ignored" means the observation is older than the stored one
+ * and changed nothing, so the answer's own state is no newer than what the
+ * gateway already applied.
+ */
 export async function persistOperations(
   pool: Pool, orderId: string, input: unknown, terminal: TerminalEvidence | null, options: ObserveOptions = {},
-): Promise<void> {
+): Promise<"stored" | "ignored"> {
   const observed = observeOperations(input, Math.floor(Date.now() / 1_000), options);
   const { operations } = observed;
   // DNS names/values and operator replies are transient buyer content, never
@@ -149,8 +154,15 @@ export async function persistOperations(
       originalTerminal: old.original_terminal,
     } : null, observed, terminal);
     if (!next) {
+      // A repeated answer under status reuse may predate a newer stamp of the
+      // same content stored from another read; it still proves the provider
+      // answered now, which the waiting clock's liveness check counts.
+      if (options.reusedAnswerAllowed && old && Number(old.revision) === operations.revision &&
+          `0x${old.projection_hash.toString("hex")}` === observed.projectionHash) {
+        await client.query("UPDATE standard_order_operations SET refreshed_at=now() WHERE order_id=$1", [orderId]);
+      }
       await client.query("COMMIT");
-      return;
+      return "ignored";
     }
     await client.query(
       `INSERT INTO standard_order_operations(order_id,revision,observed_at,projection_hash,safe_projection,original_terminal,wait_seconds)
@@ -162,6 +174,7 @@ export async function persistOperations(
         next.originalTerminal, next.waitSeconds],
     );
     await client.query("COMMIT");
+    return "stored";
   } catch (error) { await client.query("ROLLBACK"); throw error; }
   finally { client.release(); }
 }

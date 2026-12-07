@@ -383,9 +383,10 @@ export class StandardProviderDispatch {
     listing: StandardListing,
     orderId: string,
     dispatchHash: Hex,
+    fresh: boolean,
   ): Promise<{ query: SignedEnvelope<DispatchStatusQueryV1>; longLived: boolean }> {
     const audience = listing.providerControlProfile.payload.providerAudience;
-    if (!this.statusReuse.supports(audience)) {
+    if (fresh || !this.statusReuse.supports(audience)) {
       return {
         query: await this.signStatusQuery(listing, orderId, dispatchHash, FRESH_STATUS_QUERY_SECONDS),
         longLived: false,
@@ -403,9 +404,10 @@ export class StandardProviderDispatch {
     listing: StandardListing,
     orderId: string,
     dispatchHash: Hex,
+    fresh = false,
   ): Promise<DispatchStatusRead> {
     const audience = listing.providerControlProfile.payload.providerAudience;
-    const { query, longLived } = await this.statusQuery(listing, orderId, dispatchHash);
+    const { query, longLived } = await this.statusQuery(listing, orderId, dispatchHash, fresh);
     const response = await this.providerFetch(
       listing,
       listing.providerControlProfile.payload.dispatchStatusUrl,
@@ -445,12 +447,18 @@ export class StandardProviderDispatch {
         const { error, reason } = noClaim as { error: unknown; reason?: unknown };
         throw new ProviderDispatchUnknown(404, { source: "dispatch_status", error, reason: reason ?? null });
       }
-      // A provider that refuses a long-lived question no longer accepts one
-      // (for example after a rollback): ask again at once with a fresh
-      // question, as for any provider without status reuse.
-      if (longLived && response.status >= 400 && response.status < 500 && response.status !== 429) {
-        this.statusReuse.forget(audience);
-        return this.queryProviderDispatchStatus(listing, orderId, dispatchHash);
+      // A refused long-lived question may be the question's fault (a provider
+      // rolled back to 120-second questions) or the provider's own (its
+      // internal errors share the 404): ask again at once, once, with a
+      // fresh question. An accepted fresh question shows the long-lived one
+      // was refused for itself, so it is signed anew next time; that answer's
+      // header then says whether the provider still reuses. A fresh question
+      // refused too leaves the question and the provider's reuse as they were.
+      if (longLived && response.status >= 400 && response.status < 500 &&
+          response.status !== 409 && response.status !== 429) {
+        const answer = await this.queryProviderDispatchStatus(listing, orderId, dispatchHash, true);
+        this.statusReuse.drop(audience, orderId, dispatchHash);
+        return answer;
       }
       if (response.status === 409) throw new Error("PROVIDER_DISPATCH_STATUS_UNAVAILABLE");
       throw new ProviderDispatchStatusUnavailable();
@@ -615,7 +623,13 @@ export class StandardProviderDispatch {
       throw new Error("provider_dispatch_task_binding_invalid");
     }
     const evidence = terminal ? await this.terminalEvidence(listing, dispatchHash, body) : null;
-    await this.store.persistOperations(initial.orderId, body.operations, evidence, { reusedAnswerAllowed });
+    const observation: "stored" | "ignored" | undefined =
+      await this.store.persistOperations(initial.orderId, body.operations, evidence, { reusedAnswerAllowed });
+    // An answer observed before the stored one is no newer than the state the
+    // gateway already applied: it moves no order between DISPATCHED and
+    // INPUT_REQUIRED. Status reuse lifts the age limit that used to bound
+    // such a replay.
+    const current = observation !== "ignored";
     await this.journal.resolveDispatch(initial.orderId, body.taskId, responseHash, dispatchHash);
     let order = initial;
     if (["DISPATCH_STARTED", "DISPATCH_AMBIGUOUS"].includes(order.state)) {
@@ -629,7 +643,7 @@ export class StandardProviderDispatch {
       throw new Error("provider_dispatch_task_binding_invalid");
     }
     if (body.state === "input-required" && order.state === "DISPATCHED") {
-      order = await this.store.transition(
+      if (current) order = await this.store.transition(
         order,
         "INPUT_REQUIRED",
         "provider_pre_execute_hold",
@@ -638,7 +652,7 @@ export class StandardProviderDispatch {
       ["dispatching", "submitted", "working"].includes(String(body.state)) &&
       order.state === "INPUT_REQUIRED"
     ) {
-      order = await this.store.transition(
+      if (current) order = await this.store.transition(
         order,
         "DISPATCHED",
         "provider_input_accepted",

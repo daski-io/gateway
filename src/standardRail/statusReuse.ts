@@ -42,13 +42,22 @@ export class StatusQueryReuse {
 
   /** The question to send again, while it has more than the renewal margin left. */
   reusable(audience: string, orderId: string, dispatchHash: Hex, now: number): StatusQuery | null {
-    const stored = this.queries.get(key(audience, orderId, dispatchHash));
+    const id = key(audience, orderId, dispatchHash);
+    const stored = this.queries.get(id);
     if (!stored) return null;
-    if (stored.query.validBefore - now > STATUS_QUERY_RENEWAL_SECONDS) return stored.query;
-    this.queries.delete(key(audience, orderId, dispatchHash));
-    return null;
+    this.queries.delete(id);
+    if (stored.query.validBefore - now <= STATUS_QUERY_RENEWAL_SECONDS) return null;
+    // Most recently used last: the bound forgets the order read least lately.
+    this.queries.set(id, stored);
+    return stored.query;
   }
 
+  /** Forgets one order's question, so its next read signs a new one. */
+  drop(audience: string, orderId: string, dispatchHash: Hex): void {
+    this.queries.delete(key(audience, orderId, dispatchHash));
+  }
+
+  /** Keeps a newly signed long-lived question; the bound forgets the order read least lately. */
   remember(audience: string, orderId: string, dispatchHash: Hex, query: StatusQuery): void {
     const id = key(audience, orderId, dispatchHash);
     this.queries.delete(id);
@@ -68,7 +77,8 @@ export class StatusQueryReuse {
 
   /** The provider no longer accepts long-lived questions: back to fresh ones. */
   forget(audience: string): void {
-    this.audiences.delete(audience);
+    // Questions are kept only for an audience that supports reuse.
+    if (!this.audiences.delete(audience)) return;
     for (const [id, stored] of this.queries) {
       if (stored.audience === audience) this.queries.delete(id);
     }
