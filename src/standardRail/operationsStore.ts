@@ -11,6 +11,16 @@ export interface StoredOperations {
   operations: OrderOperations;
   accumulatedWaitSeconds: number;
   originalTerminal: TerminalEvidence | null;
+  /** When the gateway last stored a verified answer for the order (epoch seconds). */
+  verifiedAt: number;
+}
+export interface ObserveOptions {
+  /**
+   * The answer came from a provider with status reuse for a long-lived
+   * question, so it may repeat an answer signed earlier: its observation may
+   * be of any age (never in the future). Every other answer is observed afresh.
+   */
+  reusedAnswerAllowed?: boolean;
 }
 /** A provider observation as stored, against which the next one is judged. */
 export interface StoredObservation {
@@ -37,21 +47,28 @@ function terminalIdentity(value: TerminalEvidence) {
 }
 
 export async function loadOperations(pool: Pool, orderId: string): Promise<StoredOperations | null> {
-  const result = await pool.query<{ safe_projection: OrderOperations; wait_seconds: string; original_terminal: TerminalEvidence | null }>(
-    "SELECT safe_projection,wait_seconds,original_terminal FROM standard_order_operations WHERE order_id=$1", [orderId],
+  const result = await pool.query<{
+    safe_projection: OrderOperations; wait_seconds: string; original_terminal: TerminalEvidence | null; verified_at: string;
+  }>(
+    `SELECT safe_projection,wait_seconds,original_terminal,floor(extract(epoch FROM refreshed_at))::text AS verified_at
+       FROM standard_order_operations WHERE order_id=$1`, [orderId],
   );
   const row = result.rows[0];
   return row ? { operations: operationsSchema.parse(row.safe_projection), accumulatedWaitSeconds: Number(row.wait_seconds),
-    originalTerminal: row.original_terminal } : null;
+    originalTerminal: row.original_terminal, verifiedAt: Number(row.verified_at) } : null;
 }
 
 /**
  * A provider's signed operations, parsed and fresh at `now`: observed at most
- * 300 seconds before it and at most 30 seconds after it.
+ * 300 seconds before it and at most 30 seconds after it. A repeated answer
+ * under status reuse may be older, never later.
  */
-export function observeOperations(input: unknown, now = Math.floor(Date.now() / 1_000)): ObservedOperations {
+export function observeOperations(
+  input: unknown, now = Math.floor(Date.now() / 1_000), options: ObserveOptions = {},
+): ObservedOperations {
   const operations = operationsSchema.parse(input);
-  if (operations.observedAt > now + 30 || operations.observedAt < now - 300) {
+  if (operations.observedAt > now + 30 ||
+      (!options.reusedAnswerAllowed && operations.observedAt < now - 300)) {
     throw new Error("provider_operations_observation_stale");
   }
   const { observedAt: _observedAt, ...semantic } = operations;
@@ -105,9 +122,9 @@ export function nextObservation(
 
 /** Called only after outer signature, task binding and terminal signature verification. */
 export async function persistOperations(
-  pool: Pool, orderId: string, input: unknown, terminal: TerminalEvidence | null,
+  pool: Pool, orderId: string, input: unknown, terminal: TerminalEvidence | null, options: ObserveOptions = {},
 ): Promise<void> {
-  const observed = observeOperations(input);
+  const observed = observeOperations(input, Math.floor(Date.now() / 1_000), options);
   const { operations } = observed;
   // DNS names/values and operator replies are transient buyer content, never
   // retained in this table; the stored projection stays readable by the
@@ -149,13 +166,21 @@ export async function persistOperations(
   finally { client.release(); }
 }
 
+/**
+ * Whether the provider says the order is waiting, and whether that wait is
+ * still evidenced: its next check is not more than 300 seconds overdue and the
+ * gateway verified an answer in the last 600 seconds. `verifiedAt` is when the
+ * gateway last stored a verified answer; under status reuse a repeated answer
+ * keeps its earlier observedAt, so the later of the two counts.
+ */
 export function fulfillmentClock(operations: OrderOperations | null, admitted: boolean,
-  now = Math.floor(Date.now() / 1_000), retainedWaitSeconds = 0) {
+  now = Math.floor(Date.now() / 1_000), retainedWaitSeconds = 0, verifiedAt = 0) {
   const fulfillment = admitted ? operations?.fulfillment : null;
   const waiting = fulfillment?.phase === "dns_pending" || fulfillment?.phase === "waiting_capacity";
+  const heardAt = Math.max(operations?.observedAt ?? 0, verifiedAt);
   return {
     waiting,
-    stale: waiting && (!fulfillment.nextCheckAt || now > fulfillment.nextCheckAt + 300 || now > operations!.observedAt + 600),
+    stale: waiting && (!fulfillment.nextCheckAt || now > fulfillment.nextCheckAt + 300 || now > heardAt + 600),
     excludedSeconds: Math.max(fulfillment?.accumulatedWaitSeconds ?? 0, admitted ? retainedWaitSeconds : 0),
   };
 }

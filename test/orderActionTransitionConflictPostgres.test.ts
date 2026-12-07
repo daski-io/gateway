@@ -8,6 +8,7 @@ import { StandardRailIncidentStore } from "../src/standardRail/incidents.js";
 import { StandardRailJournal } from "../src/standardRail/journal.js";
 import { createPayerSignatureVerifier } from "../src/standardRail/payerSignature.js";
 import { StandardProviderDispatch } from "../src/standardRail/providerDispatch.js";
+import { StatusQueryReuse } from "../src/standardRail/statusReuse.js";
 import { StandardRailService } from "../src/standardRail/service.js";
 import { StandardRailStore } from "../src/standardRail/store.js";
 
@@ -110,6 +111,7 @@ function recoveryDispatcher() {
     journal: { resolveDispatch: async () => undefined },
     store,
     providerFetch,
+    statusReuse: new StatusQueryReuse(),
   }) as StandardProviderDispatch;
 }
 

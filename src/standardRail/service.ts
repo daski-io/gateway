@@ -1167,7 +1167,7 @@ export class StandardRailService {
         return;
       }
       const clock = fulfillmentClock(cached?.operations ?? null, listing.purchaseReadiness === "payer_dns",
-        Math.floor(Date.now()/1000), cached?.accumulatedWaitSeconds ?? 0);
+        Math.floor(Date.now()/1000), cached?.accumulatedWaitSeconds ?? 0, cached?.verifiedAt ?? 0);
       if (clock.waiting) {
         if (clock.stale) await this.incidents.record({
           kind: "provider_wait_progress_stale", orderId: order.orderId, state: order.state,

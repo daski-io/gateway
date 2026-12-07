@@ -12,7 +12,7 @@
   "hash": "sha256 of the exact file bytes",
   "files": {
     "README.md": {
-      "sha256": "81e917fd94c9c3c1203716a18fe91536e5b3820329e8784f3c1b64c4625134af",
+      "sha256": "538bb7760a22cff575f17898277d5ed4591d46dd95ae756679e9d1a4f73d7f95",
       "purpose": "How the set is generated, compared, vendored and verified.",
       "consumers": [
         "daski-io/provider",
