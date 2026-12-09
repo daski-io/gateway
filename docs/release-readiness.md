@@ -182,11 +182,14 @@ runs `scripts/check-release-trailers.mjs` over every pushed commit.
   `apt=2.6.2 libapt-pkg6.0=2.6.2`, PAM `1.5.2-6+deb12u3` (`libpam0g`, `libpam-modules`,
   `libpam-modules-bin`, `libpam-runtime`; CVE-2025-6020 and CVE-2024-22365, 2026-11-27),
   `libzstd1=1.5.4+dfsg2-5+deb12u1` (CVE-2026-124851, 2026-11-28) and
-  `zlib1g=1:1.2.13.dfsg-1+deb12u1` (CVE-2026-85091 and CVE-2026-27171, 2026-11-30), as the provider
-  does. When Debian supersedes any of these packages the build
-  fails loudly; bump the pin or move to a base image that already carries the
-  fix. A new Debian security update for another base-image package fails the
-  image scan the same way, and is pinned the same way.
+  `zlib1g=1:1.2.13.dfsg-1+deb12u1` (CVE-2026-85091 and CVE-2026-27171, 2026-11-30), util-linux
+  `2.38.1-5+deb12u4` (`bsdutils` at epoch `1:`, `libblkid1`, `libmount1`, `libsmartcols1`,
+  `libuuid1`, `mount`, `util-linux`, `util-linux-extra`; CVE-2026-53613, CVE-2026-13595 and
+  CVE-2026-27456, 2026-12-09) and glibc `2.36-9+deb12u15` (`libc6`, `libc-bin`; CVE-2026-136270,
+  CVE-2026-115819 and CVE-2026-121758, 2026-12-09), as the provider does. When Debian
+  supersedes any of these packages the build fails loudly; bump the pin or move to a base
+  image that already carries the fix. A new Debian security update for another base-image
+  package fails the image scan the same way, and is pinned the same way.
 - The `hono` override (`4.13.5`, three MEDIUM advisories in 4.13.0) can be
   dropped once `@modelcontextprotocol/node` requires that version or later.
 

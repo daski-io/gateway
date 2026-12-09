@@ -9,15 +9,20 @@
 # frontend above, come through Google's mirror with the same digests:
 # anonymous Docker Hub pulls from shared CI runners hit its rate limit.
 FROM mirror.gcr.io/library/node:22-bookworm-slim@sha256:de170b39439eb0e5a3444ad7d60b015614a381e10fecae2e30ec9e735122f38d AS base
-# Debian security updates for PCRE2, Perl, APT, PAM (CVE-2025-6020), zstd (CVE-2026-124851) and zlib
-# (CVE-2026-85091, CVE-2026-27171) in the Node image. The develop image scan (release-image.yml) fails
-# on fixable MEDIUM+ findings.
+# Debian security updates for PCRE2, Perl, APT, PAM (CVE-2025-6020), zstd (CVE-2026-124851), zlib
+# (CVE-2026-85091, CVE-2026-27171), util-linux (CVE-2026-53613, CVE-2026-13595, CVE-2026-27456) and
+# glibc (CVE-2026-136270, CVE-2026-115819, CVE-2026-121758) in the Node image. The develop image scan
+# (release-image.yml) fails on fixable MEDIUM+ findings.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends libpcre2-8-0=10.42-1+deb12u2 perl-base=5.36.0-7+deb12u4 \
     apt=2.6.2 libapt-pkg6.0=2.6.2 \
     libpam0g=1.5.2-6+deb12u3 libpam-modules=1.5.2-6+deb12u3 libpam-modules-bin=1.5.2-6+deb12u3 \
     libpam-runtime=1.5.2-6+deb12u3 \
     libzstd1=1.5.4+dfsg2-5+deb12u1 zlib1g=1:1.2.13.dfsg-1+deb12u1 \
+    bsdutils=1:2.38.1-5+deb12u4 libblkid1=2.38.1-5+deb12u4 libmount1=2.38.1-5+deb12u4 \
+    libsmartcols1=2.38.1-5+deb12u4 libuuid1=2.38.1-5+deb12u4 mount=2.38.1-5+deb12u4 \
+    util-linux=2.38.1-5+deb12u4 util-linux-extra=2.38.1-5+deb12u4 \
+    libc6=2.36-9+deb12u15 libc-bin=2.36-9+deb12u15 \
  && rm -rf /var/lib/apt/lists/*
 
 FROM base AS builder
