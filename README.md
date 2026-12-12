@@ -724,9 +724,26 @@ plus total to the paid amount, which must be the order's own gross. It returns
 the statement only on those authorized reads and never stores or logs it.
 Every provider lifecycle POST names the additions the gateway accepts beyond
 `inputRequest` and `documents` in `daski-order-status-additions` (now
-`salesTax` and `deliverables`, below), and a provider adds one only when
-named. An order the provider never assessed, and any provider that computes no
-tax, carries no `salesTax`.
+`salesTax`, `shipment` and `deliverables`, below), and a provider adds one
+only when named. An order the provider never assessed, and any provider that
+computes no tax, carries no `salesTax`.
+
+An order whose provider reports shipped parcels also carries its `shipment` on
+the payer-authorized status read and on the answer to an order input:
+`schemaVersion: 1`, `checkedAt`, when the provider last read its supplier, and
+for each parcel the `carrier`, `trackingNumber`, `trackingUrl` (the carrier's
+link, or `null`), `status` (`label_created`, `in_transit`, `out_for_delivery`,
+`available_for_pickup`, `delivered`, `exception` for a delay or failed delivery
+attempt the carrier reports, `returned` or `unknown`) and `deliveredAt` once
+the provider saw it delivered. A link is lowercase `https://`, a domain name
+of plain ASCII labels whose last label starts with a letter (no IP address,
+single-label host, punycode label or port), then printable ASCII; it is
+checked without a URL parser so the gateway and providers on other Node
+versions agree. Times are Unix seconds. It carries no address. The order's state stays the authority on completion: a
+shipped order stays `DISPATCHED` until the provider completes it. The gateway
+checks the shipment against `src/standardRail/orderStatusView.ts`, returns it
+only on those authorized reads and never stores or logs it. An order without
+parcels carries no `shipment`.
 
 ### Order deliverables
 

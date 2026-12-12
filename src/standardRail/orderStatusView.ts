@@ -107,11 +107,53 @@ export function salesTaxAddsUp(tax: SalesTax, orderGrossAmount: string): boolean
     usdAtomic(tax.taxableAmountUsd) <= price;
 }
 
+/// The provider's shipment for the order: each parcel its supplier shipped,
+/// with the carrier, tracking number, the carrier's tracking link when it is
+/// an https URL, a normalized status and, once delivered, when the provider
+/// saw it delivered. `checkedAt` is when the provider last read its supplier.
+/// Times are Unix seconds. It carries no address. The lifecycle state stays
+/// the authority on completion. Mirrors daski-provider
+/// src/core/standardRail/orderStatusView.ts.
+/// `exception`: the carrier reports a problem, such as a delay or a failed
+/// delivery attempt.
+export const SHIPMENT_PARCEL_STATUSES = [
+  "label_created", "in_transit", "out_for_delivery", "available_for_pickup", "delivered", "exception", "returned", "unknown",
+] as const;
+
+/// A carrier tracking link: lowercase `https://`, a domain name of ASCII
+/// letters, digits and hyphens with at least two labels, the last starting
+/// with a letter (so no IP address or single-label host such as localhost),
+/// no punycode (`xn--`) label and no port, then printable ASCII. Checked without a URL parser: this gateway and
+/// the provider run different Node versions, whose parsers disagree on some
+/// hosts, and both must accept exactly the same links.
+const TRACKING_URL = /^https:\/\/(?!(?:[^/?#]*\.)?xn--)(?:[a-z0-9-]+\.)+[a-z][a-z0-9-]*\.?(?:[/?#][\x21-\x7e]*)?$/i;
+
+export function isTrackingUrl(value: string): boolean {
+  return value.length <= 2_048 && value.startsWith("https://") && TRACKING_URL.test(value);
+}
+
+export const shipmentParcelSchema = z.object({
+  carrier: displayText(64),
+  trackingNumber: displayText(128),
+  trackingUrl: z.string().refine(isTrackingUrl).nullable(),
+  status: z.enum(SHIPMENT_PARCEL_STATUSES),
+  deliveredAt: time.nullable(),
+}).strict();
+
+export const shipmentSchema = z.object({
+  schemaVersion: z.literal(1),
+  checkedAt: time,
+  parcels: z.array(shipmentParcelSchema).min(1).max(50),
+}).strict();
+
+export type Shipment = z.infer<typeof shipmentSchema>;
+
 /** The additions as one object, the shape consumers vendor as a wire fixture. */
 export const orderStatusAdditionsSchema = z.object({
   inputRequest: inputRequestSchema.optional(),
   documents: orderDocumentsSchema.optional(),
   salesTax: salesTaxSchema.optional(),
+  shipment: shipmentSchema.optional(),
 }).strict();
 
 /// Every provider lifecycle POST asks for the additions with this header. A
@@ -122,15 +164,15 @@ export const orderStatusAdditionsSchema = z.object({
 export const ORDER_STATUS_VIEW_HEADER = "daski-order-status-view";
 
 /// The additions this gateway accepts beyond `inputRequest` and `documents`,
-/// by name, comma-separated: `salesTax` on status reads and order input
-/// answers, and `deliverables`, the standard deliverables data part
-/// (deliverables.ts) in an artifact read's result. A provider adds one only
-/// when this header names it: a gateway released before it refuses the
+/// by name, comma-separated: `salesTax` and `shipment` on status reads and
+/// order input answers, and `deliverables`, the standard deliverables data
+/// part (deliverables.ts) in an artifact read's result. A provider adds one
+/// only when this header names it: a gateway released before it refuses the
 /// unknown key or part, and a provider released before it ignores the header.
 /// The existing view header stays unchanged so providers that predate this
 /// one keep their additions.
 export const ORDER_STATUS_ADDITIONS_HEADER = "daski-order-status-additions";
-export const ACCEPTED_ORDER_STATUS_ADDITIONS = ["salesTax", DELIVERABLES_ADDITION] as const;
+export const ACCEPTED_ORDER_STATUS_ADDITIONS = ["salesTax", DELIVERABLES_ADDITION, "shipment"] as const;
 
 /** The headers of a provider lifecycle POST, published as a wire fixture. */
 export const PROVIDER_LIFECYCLE_HEADERS: Readonly<Record<string, string>> = Object.freeze({

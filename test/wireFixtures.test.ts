@@ -448,6 +448,38 @@ function orderStatusSalesTaxFixture() {
 }
 
 /**
+ * The provider's shipment exactly as the gateway passes it through on a
+ * payer-authorized status read of a shipped order: one synthetic parcel in
+ * transit with an https tracking link, and one delivered without a link. The
+ * Blue T provider vendors the same file and proves its builder emits it from
+ * its parcel records.
+ */
+function orderStatusShipmentFixture() {
+  return orderStatusAdditionsSchema.parse({
+    shipment: {
+      schemaVersion: 1,
+      checkedAt: ISSUED_AT + 3_600,
+      parcels: [
+        {
+          carrier: "gofo",
+          trackingNumber: "GF0000000000000001",
+          trackingUrl: "https://carrier.example/track?n=GF0000000000000001",
+          status: "in_transit",
+          deliveredAt: null,
+        },
+        {
+          carrier: "usps",
+          trackingNumber: "9400000000000000000002",
+          trackingUrl: null,
+          status: "delivered",
+          deliveredAt: ISSUED_AT + 1_800,
+        },
+      ],
+    },
+  });
+}
+
+/**
  * The provider's input request and order documents exactly as the gateway
  * passes them through on a payer-authorized status read (and an order input
  * answer). Values are synthetic; the shape is validated by the gateway's own
@@ -613,6 +645,7 @@ const fixtures: Record<string, () => unknown | Promise<unknown>> = {
   "provider-lifecycle-headers.json": providerLifecycleHeadersFixture,
   "order-status-input-request.json": orderStatusInputRequestFixture,
   "order-status-sales-tax.json": orderStatusSalesTaxFixture,
+  "order-status-shipment.json": orderStatusShipmentFixture,
   "order-artifact-deliverables.json": orderArtifactDeliverablesFixture,
 };
 

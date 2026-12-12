@@ -7,6 +7,7 @@ import type { Hex } from "viem";
 import { canonicalHash } from "../src/standardRail/canonical.js";
 import {
   ORDER_STATUS_ADDITIONS_HEADER, ORDER_STATUS_VIEW_HEADER, PROVIDER_LIFECYCLE_HEADERS, salesTaxAddsUp, salesTaxSchema,
+  SHIPMENT_PARCEL_STATUSES,
 } from "../src/standardRail/orderStatusView.js";
 import { issueReadCapability } from "../src/standardRail/readCapability.js";
 import { StandardRailService } from "../src/standardRail/service.js";
@@ -35,6 +36,13 @@ const GROSS = "43660000";
 const SALES_TAX = (JSON.parse(readFileSync(new URL("./wire-fixtures/order-status-sales-tax.json", import.meta.url), "utf8")) as {
   salesTax: { jurisdictions: Array<Record<string, string>> } & Record<string, unknown>;
 }).salesTax;
+
+// The published wire fixture: one parcel in transit with an https tracking
+// link and one delivered without a link. The Blue T provider vendors the same
+// file and proves its builder emits it from its parcel records.
+const SHIPMENT = (JSON.parse(readFileSync(new URL("./wire-fixtures/order-status-shipment.json", import.meta.url), "utf8")) as {
+  shipment: { parcels: Array<Record<string, unknown>> } & Record<string, unknown>;
+}).shipment;
 
 type Apply = (order: StandardOrderRecord, listing: StandardListing, response: unknown, action: string, handle: string) => Promise<Record<string, unknown>>;
 
@@ -154,7 +162,7 @@ describe("order status additions", () => {
     const headers = providerFetch.mock.calls[0]![2].headers as Record<string, string>;
     expect(headers).toEqual(PROVIDER_LIFECYCLE_HEADERS);
     expect(headers[ORDER_STATUS_VIEW_HEADER]).toBe("1");
-    expect(headers[ORDER_STATUS_ADDITIONS_HEADER]).toBe("salesTax, deliverables");
+    expect(headers[ORDER_STATUS_ADDITIONS_HEADER]).toBe("salesTax, deliverables, shipment");
   });
 
   it("fulfills an order straight from input-required on a signed completion", async () => {
@@ -255,5 +263,83 @@ describe("sales tax on the order status", () => {
     expect(salesTaxAddsUp(statement, "43660001")).toBe(true);
     expect(salesTaxAddsUp(statement, "43660000")).toBe(false);
     expect(salesTaxAddsUp(statement, "4.366e7")).toBe(false);
+  });
+});
+
+describe("shipment on the order status", () => {
+  it("passes the provider's shipment through on a status read without storing it", async () => {
+    const { service, order, listing, persistOperations } = harness("DISPATCHED");
+    const { payload, response } = await signed("working", { shipment: SHIPMENT });
+
+    const body = await service.applyLifecycleResult(order, listing, response, "status", "handle");
+
+    expect(body).toMatchObject({ shipment: SHIPMENT, orderState: "DISPATCHED" });
+    expect(persistOperations).toHaveBeenCalledExactlyOnceWith("ord", payload.operations, null);
+  });
+
+  it("carries it beside the other additions and on an order input answer", async () => {
+    const { service, order, listing } = harness();
+    const { response } = await signed("input-required", { inputRequest: INPUT_REQUEST, salesTax: SALES_TAX, shipment: SHIPMENT });
+
+    await expect(service.applyLifecycleResult(order, listing, response, "input", "handle"))
+      .resolves.toMatchObject({ inputRequest: INPUT_REQUEST, salesTax: SALES_TAX, shipment: SHIPMENT });
+  });
+
+  it("accepts every parcel status and an ordinary carrier link with a query and fragment", async () => {
+    const shipment = { ...SHIPMENT, parcels: SHIPMENT_PARCEL_STATUSES.map((status, index) => ({
+      ...SHIPMENT.parcels[0], status, trackingNumber: `GF${index}`,
+      trackingUrl: "https://Tools.USPS.com/go/TrackConfirmAction?tLabels=9400000000000000000002#top",
+    })) };
+    const { service, order, listing } = harness("DISPATCHED");
+    const { response } = await signed("working", { shipment });
+
+    await expect(service.applyLifecycleResult(order, listing, response, "status", "handle"))
+      .resolves.toMatchObject({ shipment });
+  });
+
+  it("refuses it on a cancellation", async () => {
+    const { service, order, listing } = harness("DISPATCHED");
+    const { response } = await signed("working", { shipment: SHIPMENT });
+
+    await expect(service.applyLifecycleResult(order, listing, response, "cancel", "handle"))
+      .rejects.toThrow("PROVIDER_LIFECYCLE_UNEXPECTED_CONTENT");
+  });
+
+  const parcel = SHIPMENT.parcels[0]!;
+  const changed = (patch: Record<string, unknown>) => ({ ...SHIPMENT, parcels: [{ ...parcel, ...patch }] });
+  it.each([
+    ["no parcels", { ...SHIPMENT, parcels: [] }],
+    ["more than 50 parcels", { ...SHIPMENT, parcels: Array.from({ length: 51 }, () => parcel) }],
+    ["an unknown status", changed({ status: "lost_somewhere" })],
+    ["a failed status, which reads exception", changed({ status: "failed" })],
+    ["a tracking link that is not https", changed({ trackingUrl: "http://carrier.example/track?n=1" })],
+    ["a tracking link that is not a URL", changed({ trackingUrl: "track me" })],
+    ["a punycode host in the tracking link", changed({ trackingUrl: "https://xn--ggg.com/track?n=1" })],
+    ["a punycode label deeper in the host", changed({ trackingUrl: "https://track.xn--a.example/1" })],
+    ["a non-ASCII host in the tracking link", changed({ trackingUrl: "https://träck.example/1" })],
+    ["a non-ASCII path in the tracking link", changed({ trackingUrl: "https://carrier.example/träck" })],
+    ["a newline in the tracking link", changed({ trackingUrl: "https://carrier.example/track?n=1\n" })],
+    ["credentials in the tracking link", changed({ trackingUrl: "https://user@carrier.example/track" })],
+    ["an upper-case scheme", changed({ trackingUrl: "HTTPS://carrier.example/track" })],
+    ["a tracking link over 2048 characters", changed({ trackingUrl: `https://carrier.example/${"a".repeat(2_030)}` })],
+    ["an IP address as the link's host", changed({ trackingUrl: "https://127.0.0.1/track" })],
+    ["a numeric last label in the link's host", changed({ trackingUrl: "https://0x7f.1/track" })],
+    ["a single-label host in the link", changed({ trackingUrl: "https://localhost/track" })],
+    ["a port in the link", changed({ trackingUrl: "https://carrier.example:8443/track" })],
+    ["a control character in the tracking number", changed({ trackingNumber: "GF0001\n" })],
+    ["an empty carrier", changed({ carrier: "" })],
+    ["a delivery time that is not Unix seconds", changed({ deliveredAt: "2026-12-11T05:14:49Z" })],
+    ["an unknown schema version", { ...SHIPMENT, schemaVersion: 2 }],
+    ["an extra key on a parcel", changed({ recipient: "1437 Bannock St" })],
+    ["an extra key on the shipment", { ...SHIPMENT, address: "1437 Bannock St" }],
+  ])("refuses a shipment with %s without echoing it", async (_name, shipment) => {
+    const { service, order, listing } = harness("DISPATCHED");
+    const { response } = await signed("working", { shipment });
+
+    const error = await service.applyLifecycleResult(order, listing, response, "status", "handle").catch((caught: unknown) => caught);
+
+    expect(String((error as Error).message)).toContain("PROVIDER_ORDER_STATUS_VIEW_INVALID");
+    expect(JSON.stringify(error)).not.toContain("Bannock");
+    expect(JSON.stringify(error)).not.toContain("GF000");
   });
 });

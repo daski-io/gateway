@@ -219,6 +219,18 @@
         "daski-provider src/core/tax/orderStatus.ts orderStatusSalesTax (the provider emits the same shape from its tax record)"
       ]
     },
+    "order-status-shipment.json": {
+      "consumers": [
+        "daski-provider"
+      ],
+      "emittedBy": [
+        "src/standardRail/service.ts applyLifecycleResult (passes the provider's shipment through on status reads and order input answers)",
+        "src/standardRail/orderStatusView.ts shipmentSchema"
+      ],
+      "parsedBy": [
+        "daski-provider src/core/standardRail/orderStatusView.ts orderShipmentSchema (the provider emits the same shape from its service's parcel records)"
+      ]
+    },
     "order-artifact-deliverables.json": {
       "consumers": [
         "daski-test",
