@@ -285,10 +285,10 @@ describe("shipment on the order status", () => {
       .resolves.toMatchObject({ inputRequest: INPUT_REQUEST, salesTax: SALES_TAX, shipment: SHIPMENT });
   });
 
-  it("accepts every parcel status and an ordinary carrier link with a port, query and fragment", async () => {
+  it("accepts every parcel status and an ordinary carrier link with a query and fragment", async () => {
     const shipment = { ...SHIPMENT, parcels: SHIPMENT_PARCEL_STATUSES.map((status, index) => ({
       ...SHIPMENT.parcels[0], status, trackingNumber: `GF${index}`,
-      trackingUrl: "https://Tools.USPS.com:443/go/TrackConfirmAction?tLabels=9400000000000000000002#top",
+      trackingUrl: "https://Tools.USPS.com/go/TrackConfirmAction?tLabels=9400000000000000000002#top",
     })) };
     const { service, order, listing } = harness("DISPATCHED");
     const { response } = await signed("working", { shipment });
@@ -322,6 +322,10 @@ describe("shipment on the order status", () => {
     ["credentials in the tracking link", changed({ trackingUrl: "https://user@carrier.example/track" })],
     ["an upper-case scheme", changed({ trackingUrl: "HTTPS://carrier.example/track" })],
     ["a tracking link over 2048 characters", changed({ trackingUrl: `https://carrier.example/${"a".repeat(2_030)}` })],
+    ["an IP address as the link's host", changed({ trackingUrl: "https://127.0.0.1/track" })],
+    ["a numeric last label in the link's host", changed({ trackingUrl: "https://0x7f.1/track" })],
+    ["a single-label host in the link", changed({ trackingUrl: "https://localhost/track" })],
+    ["a port in the link", changed({ trackingUrl: "https://carrier.example:8443/track" })],
     ["a control character in the tracking number", changed({ trackingNumber: "GF0001\n" })],
     ["an empty carrier", changed({ carrier: "" })],
     ["a delivery time that is not Unix seconds", changed({ deliveredAt: "2026-12-11T05:14:49Z" })],

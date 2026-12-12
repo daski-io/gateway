@@ -120,12 +120,13 @@ export const SHIPMENT_PARCEL_STATUSES = [
   "label_created", "in_transit", "out_for_delivery", "available_for_pickup", "delivered", "exception", "returned", "unknown",
 ] as const;
 
-/// A carrier tracking link: lowercase `https://`, an ASCII host of letters,
-/// digits and hyphens with no punycode (`xn--`) label, an optional port, and
-/// printable ASCII after it. Checked without a URL parser: this gateway and
+/// A carrier tracking link: lowercase `https://`, a domain name of ASCII
+/// letters, digits and hyphens with at least two labels, the last starting
+/// with a letter (so no IP address or single-label host such as localhost),
+/// no punycode (`xn--`) label and no port, then printable ASCII. Checked without a URL parser: this gateway and
 /// the provider run different Node versions, whose parsers disagree on some
 /// hosts, and both must accept exactly the same links.
-const TRACKING_URL = /^https:\/\/(?!(?:[^/?#]*\.)?xn--)[a-z0-9-]+(?:\.[a-z0-9-]+)*\.?(?::\d{1,5})?(?:[/?#][\x21-\x7e]*)?$/i;
+const TRACKING_URL = /^https:\/\/(?!(?:[^/?#]*\.)?xn--)(?:[a-z0-9-]+\.)+[a-z][a-z0-9-]*\.?(?:[/?#][\x21-\x7e]*)?$/i;
 
 export function isTrackingUrl(value: string): boolean {
   return value.length <= 2_048 && value.startsWith("https://") && TRACKING_URL.test(value);
