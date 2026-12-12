@@ -75,7 +75,7 @@
       "exercises": "dispatch status handler: POST dispatchStatusUrl"
     },
     "lifecycle.json": {
-      "sha256": "448d272389bb9d856f38213f0770682d69d648546c25c60f97d3553d09d9ce48",
+      "sha256": "813b055f011d41d4f69a79ef0d802caae6c5f9bb06973d4b58e01829012b6985",
       "purpose": "Lifecycle POSTs with grant-attested read capabilities and payer-signed authorizations (status, artifact, support, input, cancel), their headers, answers and the named refusals.",
       "consumers": [
         "daski-io/provider",

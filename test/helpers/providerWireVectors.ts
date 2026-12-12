@@ -887,8 +887,9 @@ async function lifecycleDocument(story: Story): Promise<Doc> {
     surface: "POST lifecycleUrl with {orderId, providerTaskId, action, request, authorization, grant, payer, " +
       "gatewayAudience}; answer {orderId, taskId, state, operations, signature} plus result (artifact, " +
       "support), terminalAttestation (completed, failed, canceled), inputRequest/documents only when " +
-      "the daski-order-status-view header asks, salesTax only when the daski-order-status-additions " +
-      "header names it, and the deliverables data part (https://daski.io/deliverables/v1) in an artifact's " +
+      "the daski-order-status-view header asks, salesTax and shipment only when the " +
+      "daski-order-status-additions header names each, and the deliverables data part " +
+      "(https://daski.io/deliverables/v1) in an artifact's " +
       "result only when that header names deliverables",
     signature: "signature: EIP-191 by the provider authority key over keccak256(canonicalJson(answer without " +
       "signature)), terminalAttestation included; terminalAttestation.signature: EIP-191 by the " +

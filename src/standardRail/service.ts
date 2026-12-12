@@ -22,7 +22,7 @@ import { createHmac, randomBytes, randomUUID } from "node:crypto";
 import { fulfillmentClock } from "./operationsStore.js";
 import { operationsSchema } from "./operationsSchema.js";
 import {
-  inputRequestSchema, orderDocumentsSchema, PROVIDER_LIFECYCLE_HEADERS, salesTaxAddsUp, salesTaxSchema,
+  inputRequestSchema, orderDocumentsSchema, PROVIDER_LIFECYCLE_HEADERS, salesTaxAddsUp, salesTaxSchema, shipmentSchema,
 } from "./orderStatusView.js";
 import { supportResultSchema, validateSupportRequest } from "./supportRequest.js";
 import { readinessSchema, type PurchaseReadiness } from "./readinessSchema.js";
@@ -152,14 +152,15 @@ export const FIXED_READINESS_QUOTE_MAX_SECONDS = 300;
 /// the mirrored schema, passed through, never stored or echoed in errors.
 /// The sales tax statement must also add up to what this order paid.
 function assertOrderStatusAdditions(
-  response: { state?: unknown; inputRequest?: unknown; documents?: unknown; salesTax?: unknown },
+  response: { state?: unknown; inputRequest?: unknown; documents?: unknown; salesTax?: unknown; shipment?: unknown },
   action: string,
   orderGrossAmount: string,
 ): void {
   const hasRequest = "inputRequest" in response;
   const hasDocuments = "documents" in response;
   const hasSalesTax = "salesTax" in response;
-  if (!hasRequest && !hasDocuments && !hasSalesTax) return;
+  const hasShipment = "shipment" in response;
+  if (!hasRequest && !hasDocuments && !hasSalesTax && !hasShipment) return;
   if ((action !== "status" && action !== "input") || (hasRequest && response.state !== "input-required")) {
     throw standardRailError("INTERNAL_ERROR", {
       phase: "dispatch",
@@ -169,7 +170,8 @@ function assertOrderStatusAdditions(
   const salesTax = hasSalesTax ? salesTaxSchema.safeParse(response.salesTax) : null;
   if ((hasRequest && !inputRequestSchema.safeParse(response.inputRequest).success) ||
       (hasDocuments && !orderDocumentsSchema.safeParse(response.documents).success) ||
-      (salesTax && (!salesTax.success || !salesTaxAddsUp(salesTax.data, orderGrossAmount)))) {
+      (salesTax && (!salesTax.success || !salesTaxAddsUp(salesTax.data, orderGrossAmount))) ||
+      (hasShipment && !shipmentSchema.safeParse(response.shipment).success)) {
     throw standardRailError("INTERNAL_ERROR", {
       phase: "dispatch",
       internalMessage: "PROVIDER_ORDER_STATUS_VIEW_INVALID",
@@ -2012,6 +2014,7 @@ export class StandardRailService {
       inputRequest?: unknown;
       documents?: unknown;
       salesTax?: unknown;
+      shipment?: unknown;
     };
     const lifecycleKeys = ["orderId", "taskId", "state", "signature", "operations"];
     if ("result" in response) lifecycleKeys.push("result");
@@ -2019,6 +2022,7 @@ export class StandardRailService {
     if ("inputRequest" in response) lifecycleKeys.push("inputRequest");
     if ("documents" in response) lifecycleKeys.push("documents");
     if ("salesTax" in response) lifecycleKeys.push("salesTax");
+    if ("shipment" in response) lifecycleKeys.push("shipment");
     assertExactKeys(response, lifecycleKeys, "provider lifecycle response");
     operationsSchema.parse(response.operations);
     assertOrderStatusAdditions(response, action, initial.grossAmount);

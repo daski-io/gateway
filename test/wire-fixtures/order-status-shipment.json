@@ -1,0 +1,22 @@
+{
+  "shipment": {
+    "schemaVersion": 1,
+    "checkedAt": 1756772600,
+    "parcels": [
+      {
+        "carrier": "gofo",
+        "trackingNumber": "GF0000000000000001",
+        "trackingUrl": "https://carrier.example/track?n=GF0000000000000001",
+        "status": "in_transit",
+        "deliveredAt": null
+      },
+      {
+        "carrier": "usps",
+        "trackingNumber": "9400000000000000000002",
+        "trackingUrl": null,
+        "status": "delivered",
+        "deliveredAt": 1756770800
+      }
+    ]
+  }
+}

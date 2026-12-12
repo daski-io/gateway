@@ -36,6 +36,13 @@ const SALES_TAX = (JSON.parse(readFileSync(new URL("./wire-fixtures/order-status
   salesTax: { jurisdictions: Array<Record<string, string>> } & Record<string, unknown>;
 }).salesTax;
 
+// The published wire fixture: one parcel in transit with an https tracking
+// link and one delivered without a link. The Blue T provider vendors the same
+// file and proves its builder emits it from its parcel records.
+const SHIPMENT = (JSON.parse(readFileSync(new URL("./wire-fixtures/order-status-shipment.json", import.meta.url), "utf8")) as {
+  shipment: { parcels: Array<Record<string, unknown>> } & Record<string, unknown>;
+}).shipment;
+
 type Apply = (order: StandardOrderRecord, listing: StandardListing, response: unknown, action: string, handle: string) => Promise<Record<string, unknown>>;
 
 function harness(orderState: StandardOrderRecord["state"] = "INPUT_REQUIRED") {
@@ -154,7 +161,7 @@ describe("order status additions", () => {
     const headers = providerFetch.mock.calls[0]![2].headers as Record<string, string>;
     expect(headers).toEqual(PROVIDER_LIFECYCLE_HEADERS);
     expect(headers[ORDER_STATUS_VIEW_HEADER]).toBe("1");
-    expect(headers[ORDER_STATUS_ADDITIONS_HEADER]).toBe("salesTax, deliverables");
+    expect(headers[ORDER_STATUS_ADDITIONS_HEADER]).toBe("salesTax, deliverables, shipment");
   });
 
   it("fulfills an order straight from input-required on a signed completion", async () => {
@@ -255,5 +262,58 @@ describe("sales tax on the order status", () => {
     expect(salesTaxAddsUp(statement, "43660001")).toBe(true);
     expect(salesTaxAddsUp(statement, "43660000")).toBe(false);
     expect(salesTaxAddsUp(statement, "4.366e7")).toBe(false);
+  });
+});
+
+describe("shipment on the order status", () => {
+  it("passes the provider's shipment through on a status read without storing it", async () => {
+    const { service, order, listing, persistOperations } = harness("DISPATCHED");
+    const { payload, response } = await signed("working", { shipment: SHIPMENT });
+
+    const body = await service.applyLifecycleResult(order, listing, response, "status", "handle");
+
+    expect(body).toMatchObject({ shipment: SHIPMENT, orderState: "DISPATCHED" });
+    expect(persistOperations).toHaveBeenCalledExactlyOnceWith("ord", payload.operations, null);
+  });
+
+  it("carries it beside the other additions and on an order input answer", async () => {
+    const { service, order, listing } = harness();
+    const { response } = await signed("input-required", { inputRequest: INPUT_REQUEST, salesTax: SALES_TAX, shipment: SHIPMENT });
+
+    await expect(service.applyLifecycleResult(order, listing, response, "input", "handle"))
+      .resolves.toMatchObject({ inputRequest: INPUT_REQUEST, salesTax: SALES_TAX, shipment: SHIPMENT });
+  });
+
+  it("refuses it on a cancellation", async () => {
+    const { service, order, listing } = harness("DISPATCHED");
+    const { response } = await signed("working", { shipment: SHIPMENT });
+
+    await expect(service.applyLifecycleResult(order, listing, response, "cancel", "handle"))
+      .rejects.toThrow("PROVIDER_LIFECYCLE_UNEXPECTED_CONTENT");
+  });
+
+  const parcel = SHIPMENT.parcels[0]!;
+  const changed = (patch: Record<string, unknown>) => ({ ...SHIPMENT, parcels: [{ ...parcel, ...patch }] });
+  it.each([
+    ["no parcels", { ...SHIPMENT, parcels: [] }],
+    ["more than 50 parcels", { ...SHIPMENT, parcels: Array.from({ length: 51 }, () => parcel) }],
+    ["an unknown status", changed({ status: "lost_somewhere" })],
+    ["a tracking link that is not https", changed({ trackingUrl: "http://carrier.example/track?n=1" })],
+    ["a tracking link that is not a URL", changed({ trackingUrl: "track me" })],
+    ["a control character in the tracking number", changed({ trackingNumber: "GF0001\n" })],
+    ["an empty carrier", changed({ carrier: "" })],
+    ["a delivery time that is not Unix seconds", changed({ deliveredAt: "2026-12-11T05:14:49Z" })],
+    ["an unknown schema version", { ...SHIPMENT, schemaVersion: 2 }],
+    ["an extra key on a parcel", changed({ recipient: "1437 Bannock St" })],
+    ["an extra key on the shipment", { ...SHIPMENT, address: "1437 Bannock St" }],
+  ])("refuses a shipment with %s without echoing it", async (_name, shipment) => {
+    const { service, order, listing } = harness("DISPATCHED");
+    const { response } = await signed("working", { shipment });
+
+    const error = await service.applyLifecycleResult(order, listing, response, "status", "handle").catch((caught: unknown) => caught);
+
+    expect(String((error as Error).message)).toContain("PROVIDER_ORDER_STATUS_VIEW_INVALID");
+    expect(JSON.stringify(error)).not.toContain("Bannock");
+    expect(JSON.stringify(error)).not.toContain("GF000");
   });
 });
