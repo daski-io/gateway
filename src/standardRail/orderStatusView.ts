@@ -114,23 +114,27 @@ export function salesTaxAddsUp(tax: SalesTax, orderGrossAmount: string): boolean
 /// Times are Unix seconds. It carries no address. The lifecycle state stays
 /// the authority on completion. Mirrors daski-provider
 /// src/core/standardRail/orderStatusView.ts.
+/// `exception`: the carrier reports a problem, such as a delay or a failed
+/// delivery attempt.
 export const SHIPMENT_PARCEL_STATUSES = [
-  "label_created", "in_transit", "out_for_delivery", "available_for_pickup", "delivered", "returned", "failed", "unknown",
+  "label_created", "in_transit", "out_for_delivery", "available_for_pickup", "delivered", "exception", "returned", "unknown",
 ] as const;
 
-const httpsUrl = z.string().max(2_048).refine((value) => {
-  if (CONTROL_CHARACTERS.test(value)) return false;
-  try {
-    return new URL(value).protocol === "https:";
-  } catch {
-    return false;
-  }
-});
+/// A carrier tracking link: lowercase `https://`, an ASCII host of letters,
+/// digits and hyphens with no punycode (`xn--`) label, an optional port, and
+/// printable ASCII after it. Checked without a URL parser: this gateway and
+/// the provider run different Node versions, whose parsers disagree on some
+/// hosts, and both must accept exactly the same links.
+const TRACKING_URL = /^https:\/\/(?!(?:[^/?#]*\.)?xn--)[a-z0-9-]+(?:\.[a-z0-9-]+)*\.?(?::\d{1,5})?(?:[/?#][\x21-\x7e]*)?$/i;
+
+export function isTrackingUrl(value: string): boolean {
+  return value.length <= 2_048 && value.startsWith("https://") && TRACKING_URL.test(value);
+}
 
 export const shipmentParcelSchema = z.object({
   carrier: displayText(64),
   trackingNumber: displayText(128),
-  trackingUrl: httpsUrl.nullable(),
+  trackingUrl: z.string().refine(isTrackingUrl).nullable(),
   status: z.enum(SHIPMENT_PARCEL_STATUSES),
   deliveredAt: time.nullable(),
 }).strict();

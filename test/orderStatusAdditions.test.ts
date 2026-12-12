@@ -7,6 +7,7 @@ import type { Hex } from "viem";
 import { canonicalHash } from "../src/standardRail/canonical.js";
 import {
   ORDER_STATUS_ADDITIONS_HEADER, ORDER_STATUS_VIEW_HEADER, PROVIDER_LIFECYCLE_HEADERS, salesTaxAddsUp, salesTaxSchema,
+  SHIPMENT_PARCEL_STATUSES,
 } from "../src/standardRail/orderStatusView.js";
 import { issueReadCapability } from "../src/standardRail/readCapability.js";
 import { StandardRailService } from "../src/standardRail/service.js";
@@ -284,6 +285,18 @@ describe("shipment on the order status", () => {
       .resolves.toMatchObject({ inputRequest: INPUT_REQUEST, salesTax: SALES_TAX, shipment: SHIPMENT });
   });
 
+  it("accepts every parcel status and an ordinary carrier link with a port, query and fragment", async () => {
+    const shipment = { ...SHIPMENT, parcels: SHIPMENT_PARCEL_STATUSES.map((status, index) => ({
+      ...SHIPMENT.parcels[0], status, trackingNumber: `GF${index}`,
+      trackingUrl: "https://Tools.USPS.com:443/go/TrackConfirmAction?tLabels=9400000000000000000002#top",
+    })) };
+    const { service, order, listing } = harness("DISPATCHED");
+    const { response } = await signed("working", { shipment });
+
+    await expect(service.applyLifecycleResult(order, listing, response, "status", "handle"))
+      .resolves.toMatchObject({ shipment });
+  });
+
   it("refuses it on a cancellation", async () => {
     const { service, order, listing } = harness("DISPATCHED");
     const { response } = await signed("working", { shipment: SHIPMENT });
@@ -298,8 +311,17 @@ describe("shipment on the order status", () => {
     ["no parcels", { ...SHIPMENT, parcels: [] }],
     ["more than 50 parcels", { ...SHIPMENT, parcels: Array.from({ length: 51 }, () => parcel) }],
     ["an unknown status", changed({ status: "lost_somewhere" })],
+    ["a failed status, which reads exception", changed({ status: "failed" })],
     ["a tracking link that is not https", changed({ trackingUrl: "http://carrier.example/track?n=1" })],
     ["a tracking link that is not a URL", changed({ trackingUrl: "track me" })],
+    ["a punycode host in the tracking link", changed({ trackingUrl: "https://xn--ggg.com/track?n=1" })],
+    ["a punycode label deeper in the host", changed({ trackingUrl: "https://track.xn--a.example/1" })],
+    ["a non-ASCII host in the tracking link", changed({ trackingUrl: "https://träck.example/1" })],
+    ["a non-ASCII path in the tracking link", changed({ trackingUrl: "https://carrier.example/träck" })],
+    ["a newline in the tracking link", changed({ trackingUrl: "https://carrier.example/track?n=1\n" })],
+    ["credentials in the tracking link", changed({ trackingUrl: "https://user@carrier.example/track" })],
+    ["an upper-case scheme", changed({ trackingUrl: "HTTPS://carrier.example/track" })],
+    ["a tracking link over 2048 characters", changed({ trackingUrl: `https://carrier.example/${"a".repeat(2_030)}` })],
     ["a control character in the tracking number", changed({ trackingNumber: "GF0001\n" })],
     ["an empty carrier", changed({ carrier: "" })],
     ["a delivery time that is not Unix seconds", changed({ deliveredAt: "2026-12-11T05:14:49Z" })],
