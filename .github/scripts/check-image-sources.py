@@ -26,6 +26,7 @@ Exits 1 and lists each finding as path:line: reason.
 
 from __future__ import annotations
 
+import os
 import pathlib
 import re
 import shlex
@@ -123,8 +124,19 @@ VALUE_OPTIONS = set(
 )
 
 
+def default_of(reference: str) -> str | None:
+    """The fallback in ${VAR:-default} or ${VAR-default}, which is what runs when VAR is unset."""
+    match = re.fullmatch(r"\$\{\w+:?-(.+)\}", reference.strip().strip("'\""))
+    return match.group(1) if match else None
+
+
 def allowed(reference: str, local: set[str]) -> bool:
     ref = reference.strip().strip("'\"")
+    fallback = default_of(ref)
+    if fallback is not None:
+        return allowed(fallback, local)
+    if re.match(r"\$\{?\w+\}?/", ref):
+        return False  # A registry from a variable could be Docker Hub.
     if not ref or ref.startswith(("$", "{{")) or "${{" in ref:
         return True
     if ref.startswith(ALLOWED):
@@ -195,11 +207,15 @@ def built_tags(text: str, commands: list[tuple[int, str]]) -> set[str]:
             tags.update(
                 re.findall(r"(?:^|\s)(?:-t|--tag)[\s=]+[\"']?([\w./:@${}-]+)", build.group(1))
             )
-    for match in re.finditer(r"^(\s*)tags:\s*(\|?)\s*([^\n]*)\n((?:\1\s+[^\n]*\n)*)", text, re.M):
-        values = match.group(3) + "\n" + match.group(4)
-        tags.update(
-            value.strip(" -'\"") for value in re.split(r"[\n,]", values) if value.strip(" -'\"")
+    for step in re.finditer(
+        r"^(\s*)-\s*uses:\s*docker/build-push-action[^\n]*\n((?:\1\s+[^\n]*\n|\s*\n)*)", text, re.M
+    ):
+        listed = re.search(
+            r"^(\s*)tags:\s*\|?\s*([^\n]*)\n((?:\1\s+[^\n]*\n)*)", step.group(2), re.M
         )
+        if listed:
+            values = listed.group(2) + "\n" + listed.group(3)
+            tags.update(v.strip(" -'\"") for v in re.split(r"[\n,]", values) if v.strip(" -'\""))
     return tags
 
 
@@ -236,7 +252,21 @@ def sbom_without_generator(line: str) -> bool:
     return bool(attest and "generator=" not in attest.group(1))
 
 
+def block_attests(text: str) -> list[int]:
+    """Lines of `attests: |` blocks that ask for an SBOM without naming its scanner."""
+    lines = []
+    for block in re.finditer(r"^(\s*)attests:\s*\|[-+]?\s*\n((?:\1\s+[^\n]*\n)*)", text, re.M):
+        body = block.group(2)
+        if "type=sbom" in body and "generator=" not in body:
+            lines.append(text.count("\n", 0, block.start()) + 1)
+    return lines
+
+
 def check_workflow(path: pathlib.Path, text: str, findings: list[str]) -> None:
+    for number in block_attests(text):
+        findings.append(
+            f"{path}:{number}: an SBOM without a named scanner pulls BuildKit's default from Docker Hub"
+        )
     commands = run_commands(text)
     local = built_tags(text, commands)
     for number, line in join_continuations(text):
@@ -292,7 +322,7 @@ def check_dockerfile(path: pathlib.Path, text: str, findings: list[str]) -> None
         source = re.match(r"\s*FROM\s+(?:--platform=\S+\s+)?(\S+)(?:\s+AS\s+(\S+))?", line, re.I)
         if source:
             image = source.group(1)
-            variable = re.fullmatch(r"\$\{?(\w+)\}?", image)
+            variable = re.fullmatch(r"\$\{?(\w+)\}?", image) if default_of(image) is None else None
             if variable:
                 if variable.group(1) in defaults and not allowed(
                     defaults[variable.group(1)][1], set()
@@ -346,9 +376,20 @@ def tracked_files(root: pathlib.Path) -> list[pathlib.Path]:
     """The repository's tracked files (generated and ignored trees are not its own); every file outside Git."""
     try:
         listed = subprocess.run(
-            ["git", "-C", str(root), "ls-files", "-z"], capture_output=True, check=True
+            [
+                "git",
+                "-C",
+                str(root),
+                "ls-files",
+                "-z",
+                "--cached",
+                "--others",
+                "--exclude-standard",
+            ],
+            capture_output=True,
+            check=True,
         ).stdout
-        return [pathlib.Path(name) for name in listed.decode().split("\0") if name]
+        return [pathlib.Path(os.fsdecode(name)) for name in listed.split(b"\0") if name]
     except (OSError, subprocess.CalledProcessError):
         skip = {"node_modules", ".git"}
         return [
@@ -412,6 +453,25 @@ jobs:
           tags: ghcr.io/example/app:1
           sbom: generator=mirror.gcr.io/docker/buildkit-syft-scanner:stable-1
       - run: docker run --rm ghcr.io/example/app:1 true
+      - uses: docker/build-push-action@v6
+        with:
+          tags: app:1
+          sbom: generator=mirror.gcr.io/docker/buildkit-syft-scanner:stable-1
+      - run: docker run --rm app:1 true
+""",
+    ".github/workflows/trigger.yml": """
+on:
+  push:
+    tags:
+      - postgres:16
+jobs:
+  run:
+    steps:
+      - run: docker run --rm postgres:16 true
+      - uses: docker/build-push-action@v6
+        with:
+          attests: |
+            type=sbom
 """,
     "Dockerfile": """# syntax=docker/dockerfile:1
 ARG NODE_IMAGE=node:24-bookworm-slim
@@ -420,11 +480,16 @@ FROM ${NODE_IMAGE} AS base
 FROM ${GOOD_BASE} AS good
 FROM python:3.13-slim
 FROM base AS runtime
+FROM ${PYTHON:-python:3.13-slim} AS fallback
+FROM ${REGISTRY}/library/node:22 AS registry
 RUN --mount=type=bind,from=busybox:1,target=/b true
 COPY --from=good /usr/local/bin/node /node
 """,
     "build/Containerfile": "FROM alpine:3\n",
-    "compose.yaml": "services:\n  db:\n    image: postgres:16\n  ok:\n    image: mirror.gcr.io/library/redis:7\n",
+    "compose.yaml": (
+        "services:\n  db:\n    image: postgres:16\n  ok:\n    image: mirror.gcr.io/library/redis:7\n"
+        "  env:\n    image: ${DB_IMAGE:-postgres:16}\n"
+    ),
 }
 SELF_TEST_EXPECTED = [
     ".github/workflows/bad.yml:6: image postgres:16-bookworm",
@@ -441,9 +506,14 @@ SELF_TEST_EXPECTED = [
     "Dockerfile:1: Dockerfile frontend docker/dockerfile:1",
     "Dockerfile:2: default NODE_IMAGE node:24-bookworm-slim",
     "Dockerfile:6: base image python:3.13-slim",
-    "Dockerfile:8: image busybox:1",
+    "Dockerfile:8: base image ${PYTHON:-python:3.13-slim}",
+    "Dockerfile:9: base image ${REGISTRY}/library/node:22",
+    "Dockerfile:10: image busybox:1",
     "build/Containerfile:1: base image alpine:3",
     "compose.yaml:3: image postgres:16",
+    "compose.yaml:7: image ${DB_IMAGE:-postgres:16}",
+    ".github/workflows/trigger.yml:9: docker pulls postgres:16",
+    ".github/workflows/trigger.yml:12: an SBOM without a named scanner",
 ]
 
 
@@ -472,6 +542,11 @@ def main() -> int:
         return self_test()
     root = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else ".").resolve()
     findings = check_tree(root)
+    if not any(kind_of(path) == "workflow" for path in tracked_files(root)):
+        print(
+            "image sources: no workflow file found; run from the repository root", file=sys.stderr
+        )
+        return 1
     for finding in findings:
         print(finding)
     if findings:
