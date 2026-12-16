@@ -267,6 +267,19 @@ const BROADCAST_NODE_CLASSES: Readonly<Record<string, BroadcastFailure>> = {
 };
 
 /**
+ * A `balance_fee` broadcast refusal that is the sender's balance or the
+ * chain's base fee, not the transaction: insufficient funds, or a fee cap
+ * below the block's base fee. Read like classifyBroadcastFailure, from the
+ * node's error class and own message only.
+ */
+export function isSenderFeeShortfall(error: unknown): boolean {
+  const links = rpcErrorChain(error);
+  if (links.some((link) => ["InsufficientFundsError", "FeeCapTooLowError"].includes(nameOf(link)))) return true;
+  const text = links.some(isViemError) ? rpcNodeMessage(error) : error instanceof Error ? error.message : String(error);
+  return /insufficient funds|(?:max fee per gas|fee cap)\b[^.]*\bless than (?:the )?block base fee/i.test(text);
+}
+
+/**
  * Classifies a failed eth_sendRawTransaction. A viem error is read from its
  * node error class and the node's own message only; the composed message
  * embeds the endpoint URL and the raw transaction, whose hex can contain

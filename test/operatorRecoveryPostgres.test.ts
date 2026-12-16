@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 import { createPool, runMigrations, type Pool } from "../src/db/pool.js";
 import { TransactionNotFoundError, TransactionReceiptNotFoundError, keccak256, parseTransaction, type Hex } from "viem";
 import { base } from "viem/chains";
+import { privateKeyToAccount } from "viem/accounts";
 import { StandardReputationWorker } from "../src/standardRail/reputationWorker.js";
 import type { RegisterIntent } from "../src/standardRail/reputationOperation.js";
 import { canonicalHash } from "../src/standardRail/canonical.js";
@@ -170,7 +171,7 @@ function reputationWorker(pool: Pool, finalityTag: FinalityTag = "finalized") {
     reputationContract: `0x${"22".repeat(20)}`,
     evidenceRpcUrls: ["https://rpc.example.test"], encryptionKey: Buffer.alloc(32, 1),
     recoveryIntervalMs: 10_000, finalityConfirmations: 1, finalityTag,
-    reputationPermitTtlSeconds: 900, reputationRegisterGasLimit: 1_500_000n,
+    reputationPermitTtlSeconds: 900, reputationRegisterGasLimit: 1_500_000n, reputationConfirmationGasLimit: 500_000n,
     reputationMaxFeePerGasWei: 3_000_000_000n, reputationMaxPriorityFeePerGasWei: 1_000_000_000n,
     reputationRetryDelaysSeconds: [10, 20, 40, 60],
   } as never, base);
@@ -181,7 +182,8 @@ function reputationWorker(pool: Pool, finalityTag: FinalityTag = "finalized") {
     getTransaction: vi.fn(async (_args: unknown): Promise<unknown> => {
       throw new TransactionNotFoundError({ hash: `0x${"55".repeat(32)}` });
     }),
-    getTransactionCount: vi.fn(async () => 1),
+    getTransactionCount: vi.fn(async (_args?: unknown) => 1),
+    getBalance: vi.fn(async () => 10n ** 16n),
     getBlockNumber: vi.fn(async () => 100n),
     getBlock: vi.fn(async () => ({ hash: "block", timestamp: BigInt(Math.floor(Date.now() / 1000) - 10) })),
   };
@@ -300,6 +302,117 @@ describe("reputation retry chain reconciliation (postgres)", () => {
   }), 60_000);
 });
 
+
+// On the sandbox (2026-12-16) a gas shortfall left a registration's signed
+// transaction unsent at the signer's next nonce, in an eight-hour backoff, and
+// every later write from the signer waited behind it.
+describe("signer nonce gaps (postgres)", () => {
+  const relayer = privateKeyToAccount(`0x${"11".repeat(32)}`).address.toLowerCase();
+  async function held(pool: Pool, operationId: string, state: string, nonce: number) {
+    await pool.query(`INSERT INTO standard_reputation_transactions
+      (operation_id,chain_id,relayer_address,nonce,destination,value,intent_hash,calldata_hash,
+       encrypted_raw_transaction,transaction_hash,state)
+      VALUES ($1,8453,$2,$3,'destination',0,$4,$4,$4,$5,$6)`,
+      [operationId, relayer, nonce, Buffer.alloc(32, 4), `0x${String(nonce).padStart(2, "0").repeat(32)}`, state]);
+  }
+  const due = async (pool: Pool, id: string) => (await pool.query(
+    "SELECT next_attempt_at<=now() AS due FROM standard_reputation_operations WHERE operation_id=$1", [id])).rows[0].due;
+  const bringForward = (worker: StandardReputationWorker) =>
+    (worker as unknown as { bringNonceHolderForward(): Promise<void> }).bringNonceHolderForward();
+
+  it("brings forward the transaction that holds the signer's next nonce, and no other", async () => fixture(async (pool) => {
+    const holder = await operation(pool, "pending", "balance_fee"), behind = await operation(pool, "pending", "balance_fee");
+    await held(pool, holder, "prepared", 5); await held(pool, behind, "prepared", 6);
+    const { worker, rpc } = reputationWorker(pool);
+    // A node already holds a transaction at the next nonce: no gap.
+    rpc.getTransactionCount.mockImplementation(async (args: unknown) => (args as { blockTag: string }).blockTag === "pending" ? 6 : 5);
+    await bringForward(worker);
+    expect([await due(pool, holder), await due(pool, behind)]).toEqual([false, false]);
+    // Nothing at the next nonce anywhere but in the journal: the holder goes now, the one behind it waits.
+    rpc.getTransactionCount.mockImplementation(async () => 5);
+    await bringForward(worker);
+    expect([await due(pool, holder), await due(pool, behind)]).toEqual([true, false]);
+    const health = await worker.accountHealth() as { nonceGap: Record<string, unknown> };
+    expect(health.nonceGap).toMatchObject({ nonce: "5", operationId: holder, kind: "register",
+      operationState: "pending", transactionState: "prepared", lastErrorClass: "balance_fee" });
+  }), 60_000);
+
+  it("never spends an attempt on the transaction holding the signer's next nonce, so a failing holder is not parked", async () => fixture(async (pool) => {
+    const id = await operation(pool, "pending", null);
+    await setIntent(pool, id, Math.floor(Date.now() / 1000) + 600);
+    await pool.query("UPDATE standard_reputation_operations SET attempts=0,next_attempt_at=now() WHERE operation_id=$1", [id]);
+    const { worker, rpc, send } = reputationWorker(pool);
+    // The first send meets an empty balance: the transaction is journaled at nonce 1 and waits a minute.
+    send.mockRejectedValueOnce(new Error("insufficient funds"));
+    await (worker as unknown as { runBatch(): Promise<void> }).runBatch();
+    expect((await pool.query("SELECT nonce::text,state FROM standard_reputation_transactions")).rows).toEqual([{ nonce: "1", state: "prepared" }]);
+    expect((await pool.query("SELECT attempts,last_error_class FROM standard_reputation_operations")).rows[0]).toEqual({ attempts: 0, last_error_class: "balance_fee" });
+    // Long in backoff with three attempts spent, then the node refuses every send.
+    await pool.query("UPDATE standard_reputation_operations SET attempts=3,next_attempt_at=now()+interval '50 minutes'");
+    send.mockRejectedValue(new Error("service unavailable"));
+    for (let tick = 0; tick < 3; tick += 1) {
+      await (worker as unknown as { runBatch(): Promise<void> }).runBatch();
+      await pool.query("UPDATE standard_reputation_operations SET next_attempt_at=now()+interval '50 minutes'");
+    }
+    expect(send).toHaveBeenCalledTimes(4);
+    expect((await pool.query("SELECT state,attempts,last_error_class FROM standard_reputation_operations")).rows[0])
+      .toEqual({ state: "broadcast", attempts: 3, last_error_class: "rpc_finality" });
+    expect(rpc.getTransactionCount).toHaveBeenCalled();
+  }), 60_000);
+
+  it("leaves a holder parked for the operator to it, reports the gap, and reads no chain while nothing waits long", async () => fixture(async (pool) => {
+    const parked = await operation(pool, "operator_attention", "rpc_finality");
+    await held(pool, parked, "prepared", 5);
+    const { worker, rpc } = reputationWorker(pool);
+    rpc.getTransactionCount.mockImplementation(async () => 5);
+    await bringForward(worker);
+    expect(rpc.getTransactionCount).not.toHaveBeenCalled();
+    expect(await due(pool, parked)).toBe(false);
+    expect((await worker.accountHealth() as { nonceGap: Record<string, unknown> }).nonceGap)
+      .toMatchObject({ nonce: "5", operationId: parked, operationState: "operator_attention" });
+    // A pending holder scheduled within the minute is left to its own schedule.
+    const soon = await operation(pool, "pending", "rpc_finality");
+    await pool.query("UPDATE standard_reputation_operations SET next_attempt_at=now()+interval '30 seconds' WHERE operation_id=$1", [soon]);
+    await held(pool, soon, "prepared", 7);
+    rpc.getTransactionCount.mockClear();
+    await bringForward(worker);
+    expect(rpc.getTransactionCount).not.toHaveBeenCalled();
+    rpc.getTransactionCount.mockImplementation(async () => 8);
+    expect((await worker.accountHealth() as { nonceGap: unknown }).nonceGap).toBeNull();
+  }), 60_000);
+
+  it("prepares a registration again when another transaction of the signer used the nonce no node accepted it at", async () => fixture(async (pool) => {
+    const id = await operation(pool, "pending", "balance_fee");
+    await setIntent(pool, id, Math.floor(Date.now() / 1000) + 600);
+    const tx = await transaction(pool, id, "prepared");
+    const { worker, rpc, send } = reputationWorker(pool);
+    // A payout took nonce 1: the finalized count is past it and this transaction has no receipt.
+    rpc.getTransactionCount.mockImplementation(async () => 2);
+    const operationRow = (await pool.query("SELECT * FROM standard_reputation_operations WHERE operation_id=$1", [id])).rows[0];
+    const transactionRow = (await pool.query("SELECT * FROM standard_reputation_transactions WHERE transaction_id=$1", [tx])).rows[0];
+    await (worker as unknown as { resolveNonceConflict(o: unknown, t: unknown): Promise<void> }).resolveNonceConflict(operationRow, transactionRow);
+    expect((await pool.query("SELECT state FROM standard_reputation_transactions WHERE transaction_id=$1", [tx])).rows[0].state).toBe("failed");
+    const op = (await pool.query("SELECT state,last_error_class,attempts,next_attempt_at<=now() AS due FROM standard_reputation_operations WHERE operation_id=$1", [id])).rows[0];
+    expect(op).toEqual({ state: "pending", last_error_class: "nonce_reused", attempts: 4, due: true });
+    // The next tick signs it again at the free nonce.
+    await (worker as unknown as { runBatch(): Promise<void> }).runBatch();
+    expect(send).toHaveBeenCalledOnce();
+    expect(parseTransaction(send.mock.calls[0]![0].serializedTransaction).nonce).toBe(2);
+  }), 60_000);
+
+  it("keeps a parked registration on the operator's path, which its retry accepts", async () => fixture(async (pool) => {
+    const id = await operation(pool, "operator_attention", "rpc_finality");
+    await setIntent(pool, id, Math.floor(Date.now() / 1000) + 600);
+    const tx = await transaction(pool, id, "prepared");
+    const { operator, rpc, send } = reputationWorker(pool);
+    rpc.getTransactionCount.mockImplementation(async () => 2);
+    await expect(operator.retryReputation(id)).resolves.toEqual({ operationId: id, state: "pending" });
+    expect((await pool.query("SELECT state FROM standard_reputation_transactions WHERE transaction_id=$1", [tx])).rows[0].state).toBe("failed");
+    expect((await pool.query("SELECT state,attempts FROM standard_reputation_operations WHERE operation_id=$1", [id])).rows[0])
+      .toEqual({ state: "pending", attempts: 0 });
+    expect(send).not.toHaveBeenCalled();
+  }), 60_000);
+});
 
 async function deadlineFailure(pool: Pool) {
   await pool.query("UPDATE standard_orders SET provider_task_id='existing-task'");

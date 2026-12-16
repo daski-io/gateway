@@ -473,8 +473,25 @@ core groups are:
   explicit value overrides this. With the default 1,500,000 registration
   gas limit, the Base execution fee reserve is 0.0045 ETH. `balance_fee`
   failures log the reserve from the actual signed transaction (which may
-  predate a configuration change). Account health also exposes registration
-  and confirmation reserves for newly prepared transactions.
+  predate a configuration change). A `balance_fee` for insufficient funds,
+  or a fee cap below the block's base fee, is the signer's shortfall, not
+  the operation's: like a signer outage it spends none of the five
+  attempts, and the signed transaction keeps its nonce and is sent again
+  every minute until the balance covers it. Other fee refusals spend
+  attempts as before, unless the operation holds the sender's next nonce
+  (below). Account health also exposes
+  registration and confirmation reserves for newly prepared transactions.
+- Signer nonces: order payouts and reputation writes share the sender's
+  nonces. A journaled reputation transaction no node holds, at the sender's
+  next nonce, holds every later reputation write from it. The worker brings
+  its operation forward instead of leaving it in backoff, and its failures
+  spend no attempt: it is tried again every minute rather than parked.
+  Account health reports it as `nonceGap`, also while its operation is
+  parked for the operator. A registration no node accepted whose
+  nonce another transaction of the sender used, such as a payout, can never
+  be mined: it is signed again at a free nonce (`nonce_reused`) instead of
+  parked. A review confirmation in that case is still parked for the
+  operator.
 - Operator recovery: the bearer `CATALOG_OPERATOR_TOKEN` authorizes the
   audited [order redispatch, reputation retry and hidden-service inventory endpoints](docs/operator-recovery.md)
   and the [hosted provider approval endpoints](docs/provider-approvals.md#approving).
