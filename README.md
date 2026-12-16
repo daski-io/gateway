@@ -478,7 +478,8 @@ core groups are:
   the operation's: like a signer outage it spends none of the five
   attempts, and the signed transaction keeps its nonce and is sent again
   every minute until the balance covers it. Other fee refusals spend
-  attempts as before. Account health also exposes
+  attempts as before, unless the operation holds the sender's next nonce
+  (below). Account health also exposes
   registration and confirmation reserves for newly prepared transactions.
 - Signer nonces: order payouts and reputation writes share the sender's
   nonces. A journaled reputation transaction no node holds, at the sender's
