@@ -7,7 +7,7 @@ import { expect, it, vi } from "vitest";
 import { StandardReputationWorker } from "../src/standardRail/reputationWorker.js";
 import { logger } from "../src/util/logger.js";
 
-it("logs the reserve of the persisted signed transaction on balance_fee, even after a ceiling change", async () => {
+it("logs the reserve of the persisted signed transaction on balance_fee, even after a ceiling change, and waits for the balance without spending an attempt", async () => {
   const account = privateKeyToAccount(`0x${"11".repeat(32)}`);
   const raw = await account.signTransaction({ chainId: 8453, type: "eip1559", nonce: 1,
     to: account.address, gas: 1_500_000n, maxFeePerGas: 100_000_000_000n,
@@ -38,7 +38,10 @@ it("logs the reserve of the persisted signed transaction on balance_fee, even af
       reason: "balance_fee", gasLimit: "1500000", maxFeePerGasWei: "100000000000",
       requiredReserveWei: "150000000000000000",
     }));
-    expect(query).toHaveBeenCalledWith(expect.stringContaining("UPDATE standard_reputation_operations"),
-      ["operation-1", 1, "balance_fee", "pending", 10]);
+    // The signer's balance is short, not the operation: it is retried in a
+    // minute, keeps its transaction and nonce, and spends none of its attempts.
+    expect(query).toHaveBeenCalledWith(expect.stringContaining("next_attempt_at=now()+interval '60 seconds'"), ["operation-1"]);
+    expect(query).not.toHaveBeenCalledWith(expect.stringContaining("SET attempts="), expect.anything());
+    expect(query).not.toHaveBeenCalledWith(expect.stringContaining("UPDATE standard_reputation_transactions"), expect.anything());
   } finally { send.mockRestore(); warn.mockRestore(); }
 });
