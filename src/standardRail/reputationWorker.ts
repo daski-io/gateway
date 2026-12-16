@@ -25,7 +25,7 @@ import {
 } from "./facilitatorNonceLock.js";
 import type { StandardRailConfig } from "./config.js";
 import { withRpcFailover } from "../rpc/failover.js";
-import { classifyBroadcastFailure } from "../rpc/classification.js";
+import { classifyBroadcastFailure, isSenderFeeShortfall } from "../rpc/classification.js";
 import { SignerRefused, SignerUnavailable } from "./signer.js";
 import { matchesWithAttribution } from "./builderCode.js";
 import { rpcReadTransport } from "../rpc/readTransport.js";
@@ -303,15 +303,43 @@ export class StandardReputationWorker {
     return result.rows[0] ?? null;
   }
 
+  /** Whether this operation's journaled transaction is at the signer's next nonce, which no node holds. */
+  private async holdsNextNonce(operationId: string): Promise<boolean> {
+    const journaled = await this.pool.query<{ nonce: string }>(
+      `SELECT nonce::text AS nonce FROM standard_reputation_transactions
+        WHERE operation_id=$1 AND state IN ('prepared','broadcast') ORDER BY created_at DESC LIMIT 1`,
+      [operationId],
+    );
+    const held = journaled.rows[0];
+    if (!held) return false;
+    try {
+      const { latest, pending } = await this.nextNonces();
+      return pending <= latest && Number(held.nonce) === latest;
+    } catch {
+      return false;
+    }
+  }
+
+  private nextNonces(): Promise<{ latest: number; pending: number }> {
+    return this.observe("nonceGap", async ({ client }) => {
+      const [latest, pending] = await Promise.all([
+        client.getTransactionCount({ address: this.account.address, blockTag: "latest" }),
+        client.getTransactionCount({ address: this.account.address, blockTag: "pending" }),
+      ]);
+      return { latest, pending };
+    });
+  }
+
   /**
    * A journaled transaction no node has, at the signer's next nonce, holds
    * every later reputation write from the signer (an order payout takes the
    * chain's next nonce itself). It is never left waiting out a long backoff:
    * on 2026-12-16, on the sandbox, a registration that held the next nonce
    * after a gas shortfall was scheduled eight hours ahead, and every review
-   * confirmation behind it stalled. The chain is read only while an operation with a journaled
-   * transaction is scheduled more than a minute ahead; a holder is brought
-   * forward to now, and an operation parked for the operator is left to it
+   * confirmation behind it stalled. The chain is read only while an
+   * operation with a journaled transaction is scheduled more than a minute
+   * ahead; a holder is brought forward to now, and its failures spend no
+   * attempt (fail). An operation parked for the operator is left to it
    * (account health reports the gap either way).
    */
   private async bringNonceHolderForward(): Promise<void> {
@@ -324,13 +352,7 @@ export class StandardReputationWorker {
       [this.chain.id, this.account.address.toLowerCase()],
     );
     if (!waiting.rows[0]) return;
-    const { latest, pending } = await this.observe("nonceGap", async ({ client }) => {
-      const [latest, pending] = await Promise.all([
-        client.getTransactionCount({ address: this.account.address, blockTag: "latest" }),
-        client.getTransactionCount({ address: this.account.address, blockTag: "pending" }),
-      ]);
-      return { latest, pending };
-    });
+    const { latest, pending } = await this.nextNonces();
     // A transaction at the next nonce that a node already holds is no gap.
     if (pending > latest) return;
     const holder = await this.nonceHolder(latest);
@@ -846,10 +868,17 @@ export class StandardReputationWorker {
           maxFeePerGasWei: signed.maxFeePerGas?.toString(),
           requiredReserveWei: ((signed.gas ?? 0n) * (signed.maxFeePerGas ?? 0n) + (signed.value ?? 0n)).toString(),
         });
-        // The signer's balance, not this operation, is short: like a signer
-        // outage it spends none of the five attempts, and the transaction keeps
-        // its nonce and goes out within a minute of the balance being restored.
-        await this.deferForBalance(operation.operation_id);
+        if (isSenderFeeShortfall(error)) {
+          // The signer's balance (or the chain's base fee), not this
+          // operation, is short: like a signer outage it spends none of the
+          // five attempts, and the transaction keeps its nonce and goes out
+          // within a minute of the balance being restored.
+          await this.deferForBalance(operation.operation_id);
+        } else if (transaction.state === "prepared") {
+          await this.fail(operation, "balance_fee", transaction.transaction_id);
+        } else {
+          await this.fail(operation, "balance_fee");
+        }
       } else {
         await this.fail(operation, "rpc_finality");
       }
@@ -1019,10 +1048,29 @@ export class StandardReputationWorker {
     await this.defer(operation.operation_id);
   }
 
-  private async fail(operation: OperationRow, reason: string): Promise<void> {
+  private async fail(operation: OperationRow, reason: string, transactionId?: string): Promise<void> {
+    if (reason !== "contract_rejection" && await this.holdsNextNonce(operation.operation_id)) {
+      // Every later reputation write from the signer waits for this
+      // transaction: parked, it would hold them all. It is tried again within
+      // a minute and spends no attempt.
+      await this.pool.query(
+        `UPDATE standard_reputation_operations
+            SET last_error_class=$2,next_attempt_at=now()+interval '60 seconds',updated_at=now()
+          WHERE operation_id=$1 AND state IN ('pending','broadcast')`,
+        [operation.operation_id, reason],
+      );
+      return;
+    }
     const attempts = Math.min(5, operation.attempts + 1);
     const terminal = attempts >= 5;
     const delay = terminal ? null : this.config.reputationRetryDelaysSeconds[attempts - 1]!;
+    if (terminal && transactionId && operation.kind !== "confirmation" && operation.kind !== "confirmation-v2") {
+      await this.pool.query(
+        `UPDATE standard_reputation_transactions SET state='failed',updated_at=now()
+          WHERE transaction_id=$1 AND state='prepared'`,
+        [transactionId],
+      );
+    }
     const result = await this.pool.query(
       `UPDATE standard_reputation_operations SET attempts=$2,last_error_class=$3,
          state=$4,next_attempt_at=CASE WHEN $5::integer IS NULL THEN NULL ELSE now()+($5::text||' seconds')::interval END,

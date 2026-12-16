@@ -337,6 +337,29 @@ describe("signer nonce gaps (postgres)", () => {
       operationState: "pending", transactionState: "prepared", lastErrorClass: "balance_fee" });
   }), 60_000);
 
+  it("never spends an attempt on the transaction holding the signer's next nonce, so a failing holder is not parked", async () => fixture(async (pool) => {
+    const id = await operation(pool, "pending", null);
+    await setIntent(pool, id, Math.floor(Date.now() / 1000) + 600);
+    await pool.query("UPDATE standard_reputation_operations SET attempts=0,next_attempt_at=now() WHERE operation_id=$1", [id]);
+    const { worker, rpc, send } = reputationWorker(pool);
+    // The first send meets an empty balance: the transaction is journaled at nonce 1 and waits a minute.
+    send.mockRejectedValueOnce(new Error("insufficient funds"));
+    await (worker as unknown as { runBatch(): Promise<void> }).runBatch();
+    expect((await pool.query("SELECT nonce::text,state FROM standard_reputation_transactions")).rows).toEqual([{ nonce: "1", state: "prepared" }]);
+    expect((await pool.query("SELECT attempts,last_error_class FROM standard_reputation_operations")).rows[0]).toEqual({ attempts: 0, last_error_class: "balance_fee" });
+    // Long in backoff with three attempts spent, then the node refuses every send.
+    await pool.query("UPDATE standard_reputation_operations SET attempts=3,next_attempt_at=now()+interval '50 minutes'");
+    send.mockRejectedValue(new Error("service unavailable"));
+    for (let tick = 0; tick < 3; tick += 1) {
+      await (worker as unknown as { runBatch(): Promise<void> }).runBatch();
+      await pool.query("UPDATE standard_reputation_operations SET next_attempt_at=now()+interval '50 minutes'");
+    }
+    expect(send).toHaveBeenCalledTimes(4);
+    expect((await pool.query("SELECT state,attempts,last_error_class FROM standard_reputation_operations")).rows[0])
+      .toEqual({ state: "broadcast", attempts: 3, last_error_class: "rpc_finality" });
+    expect(rpc.getTransactionCount).toHaveBeenCalled();
+  }), 60_000);
+
   it("leaves a holder parked for the operator to it, reports the gap, and reads no chain while nothing waits long", async () => fixture(async (pool) => {
     const parked = await operation(pool, "operator_attention", "rpc_finality");
     await held(pool, parked, "prepared", 5);

@@ -4,7 +4,7 @@ import { createPublicClient, http, keccak256, type Hex } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { base } from "viem/chains";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { classifyBroadcastFailure } from "../src/rpc/classification.js";
+import { classifyBroadcastFailure, isSenderFeeShortfall } from "../src/rpc/classification.js";
 import { StandardReputationWorker } from "../src/standardRail/reputationWorker.js";
 import { logger } from "../src/util/logger.js";
 import { jsonRpcErrorResponse, stubRpcFetch, type StubbedRpcReply } from "./helpers/rpcStub.js";
@@ -55,6 +55,23 @@ describe("raw-transaction broadcast classification", () => {
       expect((error as Error).message).toContain(raw);
       expect(classifyBroadcastFailure(error)).toBe(expected);
     }
+  });
+
+  it("tells the sender's shortfall from other fee refusals, from the node's answer only", async () => {
+    const raw = await rawContainingFee();
+    const cases: Array<[StubbedRpcReply, boolean]> = [
+      [{ error: { code: -32000, message: "insufficient funds for gas * price + value" } }, true],
+      [{ error: { code: -32000, message: "max fee per gas less than block base fee: maxFeePerGas: 1, baseFee: 2" } }, true],
+      [{ error: { code: -32000, message: "intrinsic gas too low" } }, false],
+      [{ error: { code: -32000, message: "max priority fee per gas higher than max fee per gas" } }, false],
+      [{ error: { code: -32603, message: "Internal error" } }, false],
+    ];
+    for (const [reply, expected] of cases) {
+      const error = await broadcastError(reply, raw);
+      expect(isSenderFeeShortfall(error)).toBe(expected);
+    }
+    expect(isSenderFeeShortfall(new Error("insufficient funds"))).toBe(true);
+    expect(isSenderFeeShortfall(new Error("invalid sender"))).toBe(false);
   });
 
   it("keeps the existing rules for an error that is not viem's", () => {
