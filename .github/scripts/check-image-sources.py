@@ -30,14 +30,57 @@ import sys
 
 ALLOWED = ("mirror.gcr.io/", "ghcr.io/")
 DOCKER_HUB = re.compile(r"(?<![\w.-])(?:docker\.io|index\.docker\.io|registry-1\.docker\.io)/")
-MIRROR_CONFIG = re.compile(r'\[registry\."docker\.io"\][^\[]*mirrors\s*=\s*\[\s*"mirror\.gcr\.io"', re.S)
+MIRROR_CONFIG = re.compile(
+    r'\[registry\."docker\.io"\][^\[]*mirrors\s*=\s*\[\s*"mirror\.gcr\.io"', re.S
+)
 # docker run/create options that take a separate value.
 VALUE_OPTIONS = {
-    "-v", "--volume", "-e", "--env", "--env-file", "--entrypoint", "--name", "-w", "--workdir", "--network", "--net",
-    "-p", "--publish", "-u", "--user", "--mount", "--platform", "-l", "--label", "--add-host", "--cap-add", "--cap-drop",
-    "--memory", "-m", "--cpus", "--shm-size", "--ulimit", "--device", "--tmpfs", "--pull", "--hostname", "-h",
-    "--security-opt", "--log-driver", "--log-opt", "--restart", "--stop-signal", "--stop-timeout", "--ipc", "--pid",
-    "--gpus", "--runtime", "--dns", "--group-add", "--health-cmd", "--cidfile",
+    "-v",
+    "--volume",
+    "-e",
+    "--env",
+    "--env-file",
+    "--entrypoint",
+    "--name",
+    "-w",
+    "--workdir",
+    "--network",
+    "--net",
+    "-p",
+    "--publish",
+    "-u",
+    "--user",
+    "--mount",
+    "--platform",
+    "-l",
+    "--label",
+    "--add-host",
+    "--cap-add",
+    "--cap-drop",
+    "--memory",
+    "-m",
+    "--cpus",
+    "--shm-size",
+    "--ulimit",
+    "--device",
+    "--tmpfs",
+    "--pull",
+    "--hostname",
+    "-h",
+    "--security-opt",
+    "--log-driver",
+    "--log-opt",
+    "--restart",
+    "--stop-signal",
+    "--stop-timeout",
+    "--ipc",
+    "--pid",
+    "--gpus",
+    "--runtime",
+    "--dns",
+    "--group-add",
+    "--health-cmd",
+    "--cidfile",
 }
 
 
@@ -91,14 +134,16 @@ def run_commands(text: str) -> list[tuple[int, str]]:
         indent, style = len(block.group(1)), block.group(2)
         body: list[tuple[int, str]] = []
         index += 1
-        while index < len(raw) and (not raw[index].strip() or len(raw[index]) - len(raw[index].lstrip()) > indent):
+        while index < len(raw) and (
+            not raw[index].strip() or len(raw[index]) - len(raw[index].lstrip()) > indent
+        ):
             if raw[index].strip():
                 body.append((index + 1, raw[index]))
             index += 1
         if style == ">" and body:
-            out.append((body[0][0], " ".join(strip_comment(l).strip() for _, l in body)))
+            out.append((body[0][0], " ".join(strip_comment(text).strip() for _, text in body)))
         elif body:
-            joined = join_continuations("\n".join(l for _, l in body))
+            joined = join_continuations("\n".join(text for _, text in body))
             out.extend((body[0][0] + n - 1, command) for n, command in joined)
     return out
 
@@ -106,7 +151,9 @@ def run_commands(text: str) -> list[tuple[int, str]]:
 def docker_images(command: str) -> list[str]:
     """The image named by each docker run, create or pull in a line."""
     images = []
-    for match in re.finditer(r"\bdocker\s+(?:container\s+)?(?:run|create|pull)\b([^;&|\n]*)", command):
+    for match in re.finditer(
+        r"\bdocker\s+(?:container\s+)?(?:run|create|pull)\b([^;&|\n]*)", command
+    ):
         rest = match.group(1)
         try:
             tokens = shlex.split(rest, posix=True)
@@ -135,19 +182,31 @@ def check_workflow(path: pathlib.Path, text: str, findings: list[str]) -> None:
         if DOCKER_HUB.search(line):
             findings.append(f"{path}:{number}: names Docker Hub directly")
         if re.search(r"--sbom(=true)?(\s|$)", line) or re.search(r"^\s*sbom:\s*true\b", line):
-            findings.append(f"{path}:{number}: an SBOM without a named scanner pulls BuildKit's default from Docker Hub")
+            findings.append(
+                f"{path}:{number}: an SBOM without a named scanner pulls BuildKit's default from Docker Hub"
+            )
         image = re.match(r"\s*(?:-\s*)?(?:image|container):\s*([^\s#]+)", line)
         if image and not allowed(image.group(1), local):
-            findings.append(f"{path}:{number}: image {image.group(1)} is not pulled through mirror.gcr.io or ghcr.io")
+            findings.append(
+                f"{path}:{number}: image {image.group(1)} is not pulled through mirror.gcr.io or ghcr.io"
+            )
         for driver in re.findall(r"driver-opts?[\s:=]+[\"']?image=([^\s\"',]+)", line):
             if not allowed(driver, local):
-                findings.append(f"{path}:{number}: BuildKit image {driver} is not pulled through mirror.gcr.io")
+                findings.append(
+                    f"{path}:{number}: BuildKit image {driver} is not pulled through mirror.gcr.io"
+                )
     for number, command in run_commands(text):
         for reference in docker_images(command):
             if not allowed(reference, local):
-                findings.append(f"{path}:{number}: docker pulls {reference}, not through mirror.gcr.io or ghcr.io")
-    if re.search(r"uses:\s*docker/setup-buildx-action|docker\s+buildx\s+create", text) and not MIRROR_CONFIG.search(text):
-        findings.append(f"{path}:1: a buildx builder without the BuildKit configuration mirroring docker.io to mirror.gcr.io")
+                findings.append(
+                    f"{path}:{number}: docker pulls {reference}, not through mirror.gcr.io or ghcr.io"
+                )
+    if re.search(
+        r"uses:\s*docker/setup-buildx-action|docker\s+buildx\s+create", text
+    ) and not MIRROR_CONFIG.search(text):
+        findings.append(
+            f"{path}:1: a buildx builder without the BuildKit configuration mirroring docker.io to mirror.gcr.io"
+        )
 
 
 def check_dockerfile(path: pathlib.Path, text: str, findings: list[str]) -> None:
@@ -155,31 +214,46 @@ def check_dockerfile(path: pathlib.Path, text: str, findings: list[str]) -> None
     for number, raw in enumerate(text.splitlines(), 1):
         syntax = re.match(r"#\s*syntax\s*=\s*(\S+)", raw.strip())
         if syntax and not allowed(syntax.group(1), set()):
-            findings.append(f"{path}:{number}: Dockerfile frontend {syntax.group(1)} is not pulled through mirror.gcr.io")
+            findings.append(
+                f"{path}:{number}: Dockerfile frontend {syntax.group(1)} is not pulled through mirror.gcr.io"
+            )
         line = strip_comment(raw)
         if DOCKER_HUB.search(line):
             findings.append(f"{path}:{number}: names Docker Hub directly")
         arg = re.match(r"\s*ARG\s+(\w*IMAGE\w*)=(\S+)", line, re.I)
         if arg and not allowed(arg.group(2), set()):
-            findings.append(f"{path}:{number}: default {arg.group(1)} {arg.group(2)} is not pulled through mirror.gcr.io")
+            findings.append(
+                f"{path}:{number}: default {arg.group(1)} {arg.group(2)} is not pulled through mirror.gcr.io"
+            )
         source = re.match(r"\s*FROM\s+(?:--platform=\S+\s+)?(\S+)(?:\s+AS\s+(\S+))?", line, re.I)
         if source:
             image = source.group(1)
             if image.lower() not in stages and image != "scratch" and not allowed(image, set()):
-                findings.append(f"{path}:{number}: base image {image} is not pulled through mirror.gcr.io")
+                findings.append(
+                    f"{path}:{number}: base image {image} is not pulled through mirror.gcr.io"
+                )
             if source.group(2):
                 stages.add(source.group(2).lower())
         copy = re.search(r"--from=([^\s]+)", line)
-        if copy and re.match(r"\s*COPY\b", line, re.I) and ("/" in copy.group(1) or ":" in copy.group(1)):
-            if copy.group(1).lower() not in stages and not allowed(copy.group(1), set()):
-                findings.append(f"{path}:{number}: COPY --from={copy.group(1)} is not pulled through mirror.gcr.io")
+        if (
+            copy
+            and re.match(r"\s*COPY\b", line, re.I)
+            and ("/" in copy.group(1) or ":" in copy.group(1))
+            and copy.group(1).lower() not in stages
+            and not allowed(copy.group(1), set())
+        ):
+            findings.append(
+                f"{path}:{number}: COPY --from={copy.group(1)} is not pulled through mirror.gcr.io"
+            )
 
 
 def check_compose(path: pathlib.Path, text: str, findings: list[str]) -> None:
     for number, raw in enumerate(text.splitlines(), 1):
         image = re.match(r"\s*image:\s*([^\s#]+)", strip_comment(raw))
         if image and not allowed(image.group(1), set()):
-            findings.append(f"{path}:{number}: image {image.group(1)} is not pulled through mirror.gcr.io or ghcr.io")
+            findings.append(
+                f"{path}:{number}: image {image.group(1)} is not pulled through mirror.gcr.io or ghcr.io"
+            )
 
 
 SELF_TEST_WORKFLOW = """
@@ -216,16 +290,34 @@ def self_test() -> int:
     findings: list[str] = []
     check_workflow(pathlib.Path("workflow.yml"), SELF_TEST_WORKFLOW, findings)
     check_dockerfile(pathlib.Path("Dockerfile"), SELF_TEST_DOCKERFILE, findings)
-    expected = ["image postgres:16-bookworm", "BuildKit image moby/buildkit", "docker pulls zricethezav/gitleaks",
-                "an SBOM without a named scanner", "names Docker Hub directly", "docker pulls docker.io/library/alpine",
-                "a buildx builder without the BuildKit configuration", "frontend docker/dockerfile:1",
-                "default NODE_IMAGE node:24-bookworm-slim", "base image python:3.13-slim"]
+    expected = [
+        "image postgres:16-bookworm",
+        "BuildKit image moby/buildkit",
+        "docker pulls zricethezav/gitleaks",
+        "an SBOM without a named scanner",
+        "names Docker Hub directly",
+        "docker pulls docker.io/library/alpine",
+        "a buildx builder without the BuildKit configuration",
+        "frontend docker/dockerfile:1",
+        "default NODE_IMAGE node:24-bookworm-slim",
+        "base image python:3.13-slim",
+    ]
     missing = [text for text in expected if not any(text in finding for finding in findings)]
-    wrong = [finding for finding in findings if any(ok in finding for ok in ("redis", "app:ci", "${NODE_IMAGE}", "base image base"))]
+    wrong = [
+        finding
+        for finding in findings
+        if any(ok in finding for ok in ("redis", "app:ci", "${NODE_IMAGE}", "base image base"))
+    ]
     if missing or wrong or len(findings) != len(expected):
-        print("image source self-test failed", {"missing": missing, "wrong": wrong, "findings": findings}, file=sys.stderr)
+        print(
+            "image source self-test failed",
+            {"missing": missing, "wrong": wrong, "findings": findings},
+            file=sys.stderr,
+        )
         return 1
-    print(f"image sources self-test: {len(findings)} Docker Hub pulls caught, mirrored and local images passed")
+    print(
+        f"image sources self-test: {len(findings)} Docker Hub pulls caught, mirrored and local images passed"
+    )
     return 0
 
 
@@ -250,8 +342,11 @@ def main() -> int:
     for finding in findings:
         print(finding)
     if findings:
-        print(f"{len(findings)} image source(s) would pull from Docker Hub; use mirror.gcr.io or ghcr.io "
-              "(.github/scripts/check-image-sources.py).", file=sys.stderr)
+        print(
+            f"{len(findings)} image source(s) would pull from Docker Hub; use mirror.gcr.io or ghcr.io "
+            "(.github/scripts/check-image-sources.py).",
+            file=sys.stderr,
+        )
         return 1
     print("image sources: every image comes through mirror.gcr.io or ghcr.io")
     return 0
