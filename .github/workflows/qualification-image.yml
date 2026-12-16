@@ -68,6 +68,11 @@ jobs:
       - uses: docker/setup-buildx-action@v3
         with:
           driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1
+          # Any Docker Hub pull the build makes on its own (a frontend, a scanner, a base)
+          # goes through Google's mirror: shared runners hit Docker Hub's rate limit.
+          buildkitd-config-inline: |
+            [registry."docker.io"]
+              mirrors = ["mirror.gcr.io"]
       - uses: docker/login-action@v3
         with:
           registry: ghcr.io
@@ -82,7 +87,8 @@ jobs:
           tags: ghcr.io/daski-io/gateway-qualification:${{ github.run_id }}-${{ github.run_attempt }}
           build-args: SOURCE_SHA=${{ steps.scope.outputs.base_commit }}
           provenance: mode=max
-          sbom: true
+          # BuildKit's default SBOM scanner comes from Docker Hub; name it through the mirror.
+          sbom: generator=mirror.gcr.io/docker/buildkit-syft-scanner:stable-1@sha256:a190379321cf51fba8c284a1834555b55e7bf58d577d574db23370461defc430
       - name: Record exact fixture OCI index and runtime descriptor
         env:
           IMAGE: ghcr.io/daski-io/gateway-qualification
