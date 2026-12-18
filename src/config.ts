@@ -10,6 +10,12 @@ import type { ChainId, Hex } from "./types.js";
 import { isHexAddress } from "./util/evmValidation.js";
 import { resolveFinalityTag, type FinalityTag } from "./util/finalityTag.js";
 
+/**
+ * Legacy Chainalysis sanctions oracle on Base mainnet.
+ * Note: Chainalysis stopped updating its public sanctions oracle contracts in
+ * March 2026, so designations and removals after that date are not reflected
+ * on-chain. See also the Base mainnet pin in loadConfig().
+ */
 export const BASE_MAINNET_SANCTIONS_ORACLE =
   "0x3a91a31cb3dc49b4db9ce721f50a9d076c8d739b" as Hex;
 
