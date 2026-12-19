@@ -783,6 +783,7 @@ export class StandardRailService {
   }
 
   async stop(): Promise<void> {
+    this.statusAnswerCache?.close();
     if (this.readinessInterval) clearInterval(this.readinessInterval);
     this.readinessInterval = null;
     if (this.dependencyInterval) clearInterval(this.dependencyInterval);
@@ -2004,6 +2005,7 @@ export class StandardRailService {
         providerTaskId: order.providerTaskId,
         requestHash,
         via: statusReadVia,
+        capabilityEpoch: order.capabilityEpoch,
         response: providerResult as Record<string, unknown>,
         revision,
         orderState,
@@ -2026,7 +2028,7 @@ export class StandardRailService {
   /**
    * The provider's remembered status answer for this order, when it still
    * describes it: asked the same way and with the same kind of authorization,
-   * the order in the state the answer left
+   * the order's capability epoch unmoved, the order in the state the answer left
    * it in, and the stored operations still at the answer's revision. The
    * recovery worker stores every new revision it hears of, so a change the
    * provider makes ends the reuse at the worker's next check.
@@ -2036,6 +2038,7 @@ export class StandardRailService {
   ): Promise<Record<string, unknown> | null> {
     const entry = this.statusAnswers.candidate(order.orderId, {
       providerTaskId: order.providerTaskId!, requestHash, via, orderState: order.state,
+      capabilityEpoch: order.capabilityEpoch,
     });
     if (!entry) return null;
     let storedRevision: number | null;

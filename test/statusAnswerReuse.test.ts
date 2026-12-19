@@ -39,9 +39,14 @@ function setup() {
   const providerFetch = vi.fn(async (_listing: unknown, _url: string, init: RequestInit) => {
     const asked = JSON.parse(String(init.body)) as { action: string };
     if (asked.action !== "status") throw new Error(`${asked.action} POST captured`);
+    const now = Math.floor(Date.now() / 1000);
+    const terminal = { orderId: "ord", taskId: "task", state: providerState, resultHash: hash("2"), completedAt: now - 5 };
     const payload = {
       orderId: "ord", taskId: "task", state: providerState,
-      operations: { schemaVersion: 1, revision, observedAt: Math.floor(Date.now() / 1000), fulfillment: null, support: null, recovery: null },
+      operations: { schemaVersion: 1, revision, observedAt: now, fulfillment: null, support: null, recovery: null },
+      ...(["completed", "failed", "canceled"].includes(providerState) ? { terminalAttestation: {
+        payload: terminal, signature: await provider.signMessage({ message: { raw: canonicalHash(terminal) } }),
+      } } : {}),
     };
     const signature = await provider.signMessage({ message: { raw: canonicalHash(payload) } });
     return new Response(JSON.stringify({ ...payload, signature }), { status: 200, headers: { "content-type": "application/json" } });
@@ -50,6 +55,10 @@ function setup() {
     storedRevision = operations.revision;
     return "stored" as const;
   });
+  const journal = {
+    assertActionChallengeOpen: vi.fn(async () => undefined),
+    consumeActionChallenge: vi.fn(async () => undefined),
+  };
   const store = {
     findByHandle: async () => order,
     loadOperations: vi.fn(async () => storedRevision === null ? null : {
@@ -70,6 +79,8 @@ function setup() {
     railConfig: { encryptionKey: key, gatewayAudience: "gateway.example", environment: "testnet",
       signers: localGatewaySigners(`0x${"34".repeat(32)}`), dispatchTimeoutMs: 3_000 },
     providerFetch,
+    journal,
+    payerSignature: { verifyPayerTypedData: vi.fn(async () => ({ verifiedVia: "recovery" as const })) },
     validateResponse: vi.fn(async () => undefined),
     signedReceipt: async () => null,
     confirmationState: { stored: async () => null },
@@ -80,8 +91,19 @@ function setup() {
   });
   const read = (action: "status" | "artifact" = "status", request: Record<string, unknown> = {}) =>
     service.performAction({ handle: "handle", action, request, readCapability }) as Promise<Record<string, unknown>>;
+  let nonce = 0;
+  const payerRead = (request: Record<string, unknown> = {}) => {
+    const now = Math.floor(Date.now() / 1000);
+    nonce += 1;
+    return service.performAction({ handle: "handle", action: "status", request, authorization: {
+      orderId: "ord", action: "status", method: "POST",
+      absoluteResourceUri: "https://gateway.example/orders/handle/actions/status",
+      requestHash: canonicalHash(request), nonce: `0x${nonce.toString(16).padStart(64, "0")}` as Hex,
+      issuedAt: now, validBefore: now + 120, signature: `0x${"ab".repeat(65)}` as Hex,
+    } }) as Promise<Record<string, unknown>>;
+  };
   return {
-    order, providerFetch, persistOperations, store, read,
+    order, providerFetch, persistOperations, store, journal, read, payerRead,
     providerMoves: (state: string) => { providerState = state; revision += 1; },
     workerStores: (next: number) => { storedRevision = next; },
   };
@@ -173,6 +195,44 @@ describe("status answer reuse", () => {
     expect(providerFetch).toHaveBeenCalledTimes(2);
   });
 
+  it("asks the provider again once the order's capability epoch has moved", async () => {
+    // An input, cancellation or support request moves it, on whichever
+    // replica took the action.
+    const { order, providerFetch, payerRead } = setup();
+
+    await payerRead();
+    order.capabilityEpoch = 1;
+    await payerRead();
+
+    expect(providerFetch).toHaveBeenCalledTimes(2);
+  });
+
+  it("checks and spends the payer's authorization on a reused answer, and keeps it from read capabilities", async () => {
+    const { providerFetch, journal, payerRead, read } = setup();
+
+    const first = await payerRead();
+    const second = await payerRead();
+    await read();
+
+    expect(second).toEqual(first);
+    expect(journal.assertActionChallengeOpen).toHaveBeenCalledTimes(2);
+    expect(journal.consumeActionChallenge).toHaveBeenCalledTimes(2);
+    expect(providerFetch.mock.calls.map(call => JSON.parse(String(call[2].body)).authorization.type ?? "payer"))
+      .toEqual(["payer", "DaskiReadCap"]);
+  });
+
+  it("serves a terminal answer again once the order is fulfilled", async () => {
+    const { providerFetch, read, providerMoves } = setup();
+    providerMoves("completed");
+
+    const first = await read();
+    const second = await read();
+
+    expect(first).toMatchObject({ state: "completed", orderState: "FULFILLED" });
+    expect(second).toEqual(first);
+    expect(providerFetch).toHaveBeenCalledTimes(1);
+  });
+
   it("asks the provider when the stored operations cannot be read", async () => {
     const { providerFetch, store, read } = setup();
 
@@ -197,39 +257,61 @@ describe("providerStateAhead", () => {
     ["canceled", "INPUT_REQUIRED", true],
     ["failed", "PROVIDER_FAILED", false],
     ["submitted", "DISPATCHED", false],
+    ["submitted", "INPUT_REQUIRED", false],
   ])("%s on %s: %s", (providerState, orderState, ahead) => {
     expect(providerStateAhead(providerState, orderState)).toBe(ahead);
   });
 });
 
 describe("StatusAnswerCache", () => {
-  const answer = { providerTaskId: "task", requestHash: hash("a"), via: "payer" as const, response: {}, revision: 1, orderState: "DISPATCHED" };
-  const ask = { providerTaskId: "task", requestHash: hash("a"), via: "payer" as const, orderState: "DISPATCHED" };
+  const answer = {
+    providerTaskId: "task", requestHash: hash("a"), via: "payer" as const, orderState: "DISPATCHED", capabilityEpoch: 0,
+    response: { state: "working" }, revision: 1,
+  };
+  const ask = { providerTaskId: "task", requestHash: hash("a"), via: "payer" as const, orderState: "DISPATCHED", capabilityEpoch: 0 };
 
   it("returns a remembered answer asked the same way and drops one asked otherwise", () => {
-    const cache = new StatusAnswerCache(30_000, 10, () => 1_000);
-    cache.remember("ord", answer);
-
-    expect(cache.candidate("ord", ask)).toMatchObject({ revision: 1, storedAtMs: 1_000 });
-    expect(cache.candidate("ord", { ...ask, via: "read-capability" })).toBeNull();
-    cache.remember("ord", answer);
-    expect(cache.candidate("ord", { ...ask, providerTaskId: "other" })).toBeNull();
-    expect(cache.size).toBe(0);
+    const cache = new StatusAnswerCache({ now: () => 1_000 });
+    for (const other of [
+      { providerTaskId: "other" }, { requestHash: hash("b") }, { via: "read-capability" as const },
+      { orderState: "INPUT_REQUIRED" }, { capabilityEpoch: 1 },
+    ]) {
+      cache.remember("ord", answer);
+      expect(cache.candidate("ord", ask)).toMatchObject({ revision: 1, storedAtMs: 1_000 });
+      expect(cache.candidate("ord", { ...ask, ...other })).toBeNull();
+      expect(cache.size).toBe(0);
+    }
   });
 
   it("drops an answer at its maximum age", () => {
     let now = 0;
-    const cache = new StatusAnswerCache(30_000, 10, () => now);
+    const cache = new StatusAnswerCache({ maxAgeMs: 30_000, now: () => now });
     cache.remember("ord", answer);
 
     now = 29_999;
     expect(cache.candidate("ord", ask)).not.toBeNull();
     now = 30_000;
     expect(cache.candidate("ord", ask)).toBeNull();
+    cache.close();
+  });
+
+  it("removes an answer nobody reads again once its maximum age has passed", () => {
+    vi.useFakeTimers();
+    const cache = new StatusAnswerCache({ maxAgeMs: STATUS_ANSWER_MAX_AGE_MS });
+    cache.remember("a", answer);
+    vi.advanceTimersByTime(10_000);
+    cache.remember("b", answer);
+
+    vi.advanceTimersByTime(STATUS_ANSWER_MAX_AGE_MS - 10_000);
+    expect(cache.size).toBe(1);
+    vi.advanceTimersByTime(10_000);
+    expect(cache.size).toBe(0);
+    expect(cache.storedBytes).toBe(0);
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it("keeps at most its bound, dropping the oldest", () => {
-    const cache = new StatusAnswerCache(30_000, 2, () => 0);
+    const cache = new StatusAnswerCache({ maxEntries: 2, now: () => 0 });
     cache.remember("a", answer);
     cache.remember("b", answer);
     cache.remember("a", answer);
@@ -239,5 +321,21 @@ describe("StatusAnswerCache", () => {
     expect(cache.candidate("b", ask)).toBeNull();
     expect(cache.candidate("a", ask)).not.toBeNull();
     expect(cache.candidate("c", ask)).not.toBeNull();
+    cache.close();
+  });
+
+  it("never keeps a large answer and keeps within its byte budget", () => {
+    const cache = new StatusAnswerCache({ maxAnswerBytes: 100, budgetBytes: 150, now: () => 0 });
+    expect(cache.remember("big", { ...answer, response: { pad: "x".repeat(200) } })).toBe(false);
+    expect(cache.size).toBe(0);
+
+    const sized = { ...answer, response: { pad: "x".repeat(70) } };
+    expect(cache.remember("a", sized)).toBe(true);
+    expect(cache.remember("b", sized)).toBe(true);
+
+    expect(cache.size).toBe(1);
+    expect(cache.candidate("a", ask)).toBeNull();
+    expect(cache.storedBytes).toBeLessThanOrEqual(150);
+    cache.close();
   });
 });
