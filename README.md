@@ -280,6 +280,11 @@ npm test
 The runtime always starts the standard rail. `PAYMENT_RAIL` is intentionally
 not a configuration option.
 
+A gateway on an empty database downloads OFAC's SDN list when it first starts
+and refuses to start without it ([sanctions screening](docs/sanctions-screening.md));
+after that, the stored list lets it start offline until the list is older than
+`STANDARD_RAIL_SANCTIONS_LIST_MAX_AGE_MS`. The test suite never reaches OFAC.
+
 ## Delivery review reliability
 
 Sponsored reviews require `reviewProtocol: 2` on new prepare/submit requests.
