@@ -10,19 +10,33 @@ import { logger } from "../util/logger.js";
 export const OFAC_SDN_XML_URL =
   "https://sanctionslistservice.ofac.treas.gov/api/PublicationPreview/exports/SDN.XML";
 
-/** Larger than the list has ever been (about 30 MB in December 2026), so a
- * runaway response is cut off instead of filling memory. */
-const MAX_DOCUMENT_BYTES = 128 * 1024 * 1024;
+/** About twice the list's size in December 2026 (30 MB), so a runaway
+ * response is cut off instead of filling memory. */
+const MAX_DOCUMENT_BYTES = 64 * 1024 * 1024;
 const DOWNLOAD_TIMEOUT_MS = 180_000;
-const PROBE_TIMEOUT_MS = 30_000;
 /** How soon OFAC is tried again while the list is missing or stale. */
 const RETRY_MS = 60_000;
+/** An unchanged publication is still downloaded and checked this often: its
+ * storage location alone never confirms a list for longer. */
+const REDOWNLOAD_MS = 24 * 3_600_000;
+/** A list OFAC has not confirmed for longer is reported as aging, well before
+ * the maximum age stops screening. */
+const AGING_MS = 24 * 3_600_000;
+/** A new list dropping more than this share of the held list's addresses is
+ * logged loudly. It is still applied: OFAC's delistings are real changes. */
+const LARGE_DROP = 0.2;
+
+export const SANCTIONS_LIST_LIMITS = {
+  maxRefreshIntervalMs: REDOWNLOAD_MS,
+  minMaxAgeMs: 3_600_000,
+  maxMaxAgeMs: 14 * 24 * 3_600_000,
+} as const;
 
 export interface SanctionsListSnapshot {
   /** OFAC's publish date, YYYY-MM-DD. */
   publishDate: string;
   recordCount: number;
-  /** sha256 of the document as OFAC served it. */
+  /** sha256 of the document's text. */
   contentSha256: string;
   /** Every distinct EVM address the list names, lowercase and sorted. */
   addresses: readonly string[];
@@ -30,7 +44,9 @@ export interface SanctionsListSnapshot {
 
 export interface SanctionsListStatus {
   source: "ofac-sdn";
-  state: "ready" | "stale" | "missing";
+  /** aging: usable, but OFAC has not confirmed it for over a day. stale and
+   * missing refuse screening. */
+  state: "ready" | "aging" | "stale" | "missing";
   publishDate: string | null;
   /** The last time OFAC was seen serving this exact list. */
   verifiedAt: string | null;
@@ -99,12 +115,19 @@ export function parseOfacSdnXml(document: string): SanctionsListSnapshot {
     throw new Error(`SDN document holds ${entries} entries but declares ${counted[1]}`);
   }
   const addresses = new Set<string>();
+  let currencyIds = 0;
   for (const match of text.matchAll(/<id>([\s\S]*?)<\/id>/g)) {
     const type = element(match[1]!, "idType");
+    if (!type?.startsWith("Digital Currency Address")) continue;
+    currencyIds += 1;
     const number = element(match[1]!, "idNumber");
-    if (type?.startsWith("Digital Currency Address") && number && /^0x[0-9a-fA-F]{40}$/.test(number)) {
-      addresses.add(number.toLowerCase());
-    }
+    if (number && /^0[xX][0-9a-fA-F]{40}$/.test(number)) addresses.add(number.toLowerCase());
+  }
+  // A changed layout must not drop addresses silently: every digital currency
+  // identifier the document declares has to be one this reader parsed.
+  const declared = text.match(/<idType>\s*Digital Currency Address/g)?.length ?? 0;
+  if (declared !== currencyIds) {
+    throw new Error(`SDN document declares ${declared} digital currency identifiers but ${currencyIds} could be read`);
   }
   if (addresses.size === 0) throw new Error("SDN document names no EVM address");
   return {
@@ -120,7 +143,10 @@ interface LoadedList {
   set: ReadonlySet<string>;
   /** Where OFAC's export redirected for this publication, when it did. */
   publication: string | null;
+  /** The last time OFAC was seen serving this list. */
   verifiedAt: Date;
+  /** The last time the document itself was downloaded and checked. */
+  downloadedAt: Date;
 }
 
 interface ListRow {
@@ -129,6 +155,7 @@ interface ListRow {
   record_count: number;
   publication: string | null;
   addresses: string[];
+  fetched_at: Date;
   verified_at: Date;
 }
 
@@ -152,12 +179,6 @@ async function readBounded(response: Response): Promise<string> {
   return Buffer.concat(chunks).toString("utf8");
 }
 
-/** The publication a redirect names, without its signed query string. */
-function publicationOf(location: string, base: string): string {
-  const target = new URL(location, base);
-  return `${target.origin}${target.pathname}`;
-}
-
 export interface OfacSanctionsListOptions {
   pool: Pool;
   url: string;
@@ -171,9 +192,10 @@ export interface OfacSanctionsListOptions {
  * The OFAC SDN list the gateway screens against, beside the on-chain oracle.
  *
  * The last good list is kept in the database, so a restart or a new instance
- * screens at once without waiting for OFAC. A background refresh confirms the
- * list hourly: when OFAC's export still redirects to the publication already
- * held, nothing is downloaded; otherwise the document is downloaded, checked
+ * screens at once while the stored list is within its maximum age. A
+ * background refresh confirms the list hourly: when OFAC's export still
+ * redirects to the publication already held, it is confirmed without a
+ * download, for at most a day; otherwise the document is downloaded, checked
  * and stored. A list not confirmed within the maximum age is not trusted, and
  * screening then refuses like an oracle outage. A download that fails its
  * checks, or whose publish date is older than the list held, leaves the held
@@ -182,6 +204,7 @@ export interface OfacSanctionsListOptions {
 export class OfacSanctionsList implements SanctionsScreeningList {
   private readonly fetchImpl: typeof fetch;
   private readonly now: () => number;
+  private readonly stopped = new AbortController();
   private current: LoadedList | null = null;
   private loading: Promise<void> | null = null;
   private refreshing: Promise<void> | null = null;
@@ -195,7 +218,7 @@ export class OfacSanctionsList implements SanctionsScreeningList {
   }
 
   start(): void {
-    if (this.timer) return;
+    if (this.timer || this.stopped.signal.aborted) return;
     void this.refresh().catch(() => undefined);
     this.timer = setInterval(() => {
       void this.refresh().catch(() => undefined);
@@ -208,18 +231,19 @@ export class OfacSanctionsList implements SanctionsScreeningList {
     this.retryTimer.unref();
   }
 
+  /** Stops the timers and abandons any OFAC read in flight. */
   stop(): void {
     if (this.timer) clearInterval(this.timer);
     if (this.retryTimer) clearInterval(this.retryTimer);
     this.timer = null;
     this.retryTimer = null;
+    this.stopped.abort();
   }
 
   /**
    * Loads a usable list before the gateway starts serving, waiting at most
    * timeoutMs. A stored list confirmed within the maximum age needs no OFAC
-   * read. Never throws: without a list the gateway starts, refuses screening
-   * and keeps trying OFAC every minute.
+   * read. Never throws; status() says what it found.
    */
   async warm(timeoutMs: number): Promise<void> {
     let timer: NodeJS.Timeout | undefined;
@@ -229,7 +253,7 @@ export class OfacSanctionsList implements SanctionsScreeningList {
     });
     await Promise.race([
       this.ensureUsable().catch((error: unknown) => {
-        logger.warn("starting without a usable sanctions list; screening refuses until OFAC is reached", { error });
+        logger.warn("no usable sanctions list at start-up", { error, status: this.status() });
       }),
       waited,
     ]);
@@ -247,7 +271,7 @@ export class OfacSanctionsList implements SanctionsScreeningList {
     const ageMs = Math.max(0, this.now() - this.current.verifiedAt.getTime());
     return {
       source: "ofac-sdn",
-      state: ageMs <= this.options.maxAgeMs ? "ready" : "stale",
+      state: ageMs > this.options.maxAgeMs ? "stale" : ageMs > AGING_MS ? "aging" : "ready",
       publishDate: this.current.snapshot.publishDate,
       verifiedAt: this.current.verifiedAt.toISOString(),
       ageSeconds: Math.floor(ageMs / 1_000),
@@ -283,9 +307,11 @@ export class OfacSanctionsList implements SanctionsScreeningList {
     this.lastAttemptAt = this.now();
     this.refreshing = this.refreshOnce()
       .catch((error: unknown) => {
-        logger.error("sanctions list refresh failed; the held list stays", {
-          error, status: this.status(),
-        });
+        if (this.stopped.signal.aborted) throw error;
+        const status = this.status();
+        logger.error(status.state === "aging" || status.state === "stale"
+          ? "sanctions list refresh failed and OFAC has not confirmed the list for over a day; screening refuses at the maximum age"
+          : "sanctions list refresh failed; the held list stays", { error, status });
         throw error;
       })
       .finally(() => {
@@ -312,29 +338,30 @@ export class OfacSanctionsList implements SanctionsScreeningList {
     if (this.loading) return this.loading;
     this.loading = this.options.pool.query<ListRow>(
       `SELECT content_sha256,to_char(publish_date,'YYYY-MM-DD') AS publish_date,record_count,
-              publication,addresses,verified_at
+              publication,addresses,fetched_at,verified_at
          FROM standard_sanctions_lists WHERE source='ofac-sdn'
-        ORDER BY verified_at DESC LIMIT 1`,
+        ORDER BY publish_date DESC,verified_at DESC LIMIT 1`,
     ).then(({ rows }) => {
       const row = rows[0];
-      if (row && !this.current) this.adopt(fromRow(row));
+      if (row && !this.current) this.current = fromRow(row);
     }).finally(() => {
       this.loading = null;
     });
     return this.loading;
   }
 
-  private adopt(list: LoadedList): void {
-    if (this.current && this.current.verifiedAt > list.verifiedAt) return;
-    this.current = list;
+  private signal(timeoutMs: number): AbortSignal {
+    return AbortSignal.any([this.stopped.signal, AbortSignal.timeout(timeoutMs)]);
   }
 
   private async refreshOnce(): Promise<void> {
     await this.load();
     const verifiedAt = new Date(this.now());
+    // The export usually redirects to the publication's storage; when it
+    // answers with the document itself, this same read downloads it.
     const probe = await this.fetchImpl(this.options.url, {
       redirect: "manual",
-      signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
+      signal: this.signal(DOWNLOAD_TIMEOUT_MS),
     });
     let document: Response;
     let publication: string | null = null;
@@ -342,14 +369,18 @@ export class OfacSanctionsList implements SanctionsScreeningList {
       await probe.body?.cancel();
       const location = probe.headers.get("location");
       if (!location) throw new Error(`SDN export answered ${probe.status} without a location`);
-      publication = publicationOf(location, this.options.url);
+      const target = new URL(location, this.options.url);
+      if (target.protocol !== "https:") throw new Error("SDN export redirected to a non-HTTPS location");
+      publication = `${target.origin}${target.pathname}`;
       const held = this.current;
-      if (held && held.publication === publication) {
-        await this.confirm(held, verifiedAt);
+      if (held && held.publication === publication &&
+        verifiedAt.getTime() - held.downloadedAt.getTime() < REDOWNLOAD_MS) {
+        await this.confirm(held, verifiedAt, false);
         return;
       }
-      document = await this.fetchImpl(new URL(location, this.options.url).href, {
-        signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS),
+      document = await this.fetchImpl(target.href, {
+        redirect: "error",
+        signal: this.signal(DOWNLOAD_TIMEOUT_MS),
       });
     } else {
       document = probe;
@@ -366,7 +397,7 @@ export class OfacSanctionsList implements SanctionsScreeningList {
       );
     }
     if (held && held.snapshot.contentSha256 === snapshot.contentSha256) {
-      await this.confirm({ ...held, publication: publication ?? held.publication }, verifiedAt);
+      await this.confirm({ ...held, publication: publication ?? held.publication }, verifiedAt, true);
       return;
     }
     await this.options.pool.query(
@@ -375,28 +406,41 @@ export class OfacSanctionsList implements SanctionsScreeningList {
        VALUES('ofac-sdn',$1,$2::date,$3,$4,$5,$6,$6)
        ON CONFLICT (source,content_sha256) DO UPDATE
          SET verified_at=GREATEST(standard_sanctions_lists.verified_at,EXCLUDED.verified_at),
+             fetched_at=GREATEST(standard_sanctions_lists.fetched_at,EXCLUDED.fetched_at),
              publication=COALESCE(EXCLUDED.publication,standard_sanctions_lists.publication)`,
       [Buffer.from(snapshot.contentSha256, "hex"), snapshot.publishDate, snapshot.recordCount,
         publication, snapshot.addresses, verifiedAt],
     );
-    const previous = held?.snapshot;
-    this.adopt({ snapshot, set: new Set(snapshot.addresses), publication, verifiedAt });
+    // This instance's own download: newer or the same publication date, so
+    // it replaces the held list whatever another instance's clock recorded.
+    const set = new Set(snapshot.addresses);
+    this.current = { snapshot, set, publication, verifiedAt, downloadedAt: verifiedAt };
+    const added = held ? snapshot.addresses.filter((address) => !held.set.has(address)).length : null;
+    const removed = held ? held.snapshot.addresses.filter((address) => !set.has(address)).length : null;
+    if (held && removed !== null && removed > held.snapshot.addresses.length * LARGE_DROP) {
+      logger.error("sanctions list dropped many addresses; applied as published, check OFAC's notices", {
+        publishDate: snapshot.publishDate, removed, addressCount: snapshot.addresses.length,
+      });
+    }
     logger.info("sanctions list updated", {
-      publishDate: snapshot.publishDate,
-      addressCount: snapshot.addresses.length,
-      added: previous ? snapshot.addresses.filter((a) => !previous.addresses.includes(a)).length : null,
-      removed: previous ? previous.addresses.filter((a) => !snapshot.addresses.includes(a)).length : null,
+      publishDate: snapshot.publishDate, addressCount: snapshot.addresses.length, added, removed,
     });
   }
 
-  private async confirm(list: LoadedList, verifiedAt: Date): Promise<void> {
+  private async confirm(list: LoadedList, verifiedAt: Date, downloaded: boolean): Promise<void> {
     await this.options.pool.query(
       `UPDATE standard_sanctions_lists
-          SET verified_at=GREATEST(verified_at,$2),publication=COALESCE($3,publication)
+          SET verified_at=GREATEST(verified_at,$2),
+              fetched_at=CASE WHEN $4 THEN GREATEST(fetched_at,$2) ELSE fetched_at END,
+              publication=COALESCE($3,publication)
         WHERE source='ofac-sdn' AND content_sha256=$1`,
-      [Buffer.from(list.snapshot.contentSha256, "hex"), verifiedAt, list.publication],
+      [Buffer.from(list.snapshot.contentSha256, "hex"), verifiedAt, list.publication, downloaded],
     );
-    this.adopt({ ...list, verifiedAt });
+    this.current = {
+      ...list,
+      verifiedAt: verifiedAt > list.verifiedAt ? verifiedAt : list.verifiedAt,
+      downloadedAt: downloaded ? verifiedAt : list.downloadedAt,
+    };
   }
 }
 
@@ -412,5 +456,6 @@ function fromRow(row: ListRow): LoadedList {
     set: new Set(addresses),
     publication: row.publication,
     verifiedAt: row.verified_at,
+    downloadedAt: row.fetched_at,
   };
 }

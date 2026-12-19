@@ -19,7 +19,7 @@ import { ServiceRegistrationService } from "../serviceRegistration/service.js";
 import { ServiceRegistrationStore } from "../serviceRegistration/store.js";
 import { CdpStandardFacilitator } from "../standardRail/facilitator.js";
 import { StandardChainEvidence } from "../standardRail/evidence.js";
-import { OfacSanctionsList } from "../standardRail/sanctionsList.js";
+import { OfacSanctionsList, type SanctionsListStatus } from "../standardRail/sanctionsList.js";
 import type { StandardRailConfig } from "../standardRail/config.js";
 import { PostgresFacilitatorNonceLock } from "../standardRail/facilitatorNonceLock.js";
 import { createStandardRailMcp } from "../standardRail/mcp.js";
@@ -82,8 +82,8 @@ export async function createStandardGatewayHttp(
   mcp: McpWiring | null;
   standardRailStart: () => void;
   standardRailStop: () => Promise<void>;
-  /** Loads the OFAC sanctions list before the gateway serves (never throws). */
-  warmSanctionsList: (timeoutMs: number) => Promise<void>;
+  /** Loads the OFAC sanctions list before the gateway serves; never throws. */
+  warmSanctionsList: (timeoutMs: number) => Promise<SanctionsListStatus>;
 }> {
   const app = express();
   // The edge boundary decides who the client is before anything reads it:
@@ -229,7 +229,10 @@ export async function createStandardGatewayHttp(
   return {
     app,
     mcp,
-    warmSanctionsList: (timeoutMs) => sanctionsList.warm(timeoutMs),
+    warmSanctionsList: async (timeoutMs) => {
+      await sanctionsList.warm(timeoutMs);
+      return sanctionsList.status();
+    },
     standardRailStart: () => {
       if (options.lifecycle.isStopping()) return;
       sanctionsList.start();

@@ -202,6 +202,29 @@ describe("readiness", () => {
   });
 });
 
+describe("sanctions list readiness", () => {
+  it("is read live: an aging list is ready, a stale one fails readiness at once", async () => {
+    let state: "aging" | "stale" = "aging";
+    const app = express();
+    app.use(createStandardMetaRouter({ config: { catalogOperatorToken: "list-readiness-token-0123456789abcdef", x402Network: "eip155:84532", chainId: 84532 } as never,
+      pool: { query: async () => ({ rows: [] }) } as never, lifecycle: { isStopping: () => false } as never, railConfig: {} as never,
+      service: { signerStatuses: () => [], areDependenciesReady: () => true,
+        screeningListStatus: () => ({ ...clearSanctionsList.status(), state }),
+        operationalHealth: async () => ({}), railProfileHash: hash("a"),
+        salesOutage: { publicStatus: async () => ({ salesOpen: true }), operatorState: async () => ({ salesOpen: true, revision: 0 }) } } as never }));
+    const url = await serve(app);
+    const aging = await fetch(`${url}/health/ready`);
+    expect(aging.status).toBe(200);
+    expect(await aging.json()).toMatchObject({
+      dependencies: { sanctionsList: "ready" }, screening: { sanctionsList: { state: "aging", publishDate: "2026-12-18" } },
+    });
+    state = "stale";
+    const stale = await fetch(`${url}/health/ready`);
+    expect(stale.status).toBe(503);
+    expect(await stale.json()).toMatchObject({ status: "unready", dependencies: { sanctionsList: "unready" } });
+  });
+});
+
 describe("signer health wired into the gates and paid-order reads", () => {
   it("closes new challenges once a real Privy role is refused, saying nothing was charged", async () => {
     vi.spyOn(logger, "error").mockImplementation(() => undefined);

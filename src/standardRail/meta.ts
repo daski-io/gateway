@@ -212,7 +212,12 @@ export function createStandardMetaRouter(args: {
     const signers = args.service.signerStatuses().map((signer) => operator ? signer
       : { role: signer.role, backend: signer.backend, status: signer.status });
     const signersReady = signers.every((signer) => signer.status === "healthy");
-    const ready = databaseReady && dependenciesReady && signersReady && !args.lifecycle.isStopping();
+    // Read live: a list that went stale since the last dependency check
+    // refuses every purchase, so it is not ready either.
+    const sanctionsList = args.service.screeningListStatus();
+    const sanctionsListReady = sanctionsList.state === "ready" || sanctionsList.state === "aging";
+    const ready = databaseReady && dependenciesReady && signersReady && sanctionsListReady &&
+      !args.lifecycle.isStopping();
     res.status(ready ? 200 : 503).json({
       status: ready ? "ready" : "unready",
       version: GATEWAY_VERSION,
@@ -229,13 +234,14 @@ export function createStandardMetaRouter(args: {
         admission: "ready",
         standardRail: dependenciesReady ? "ready" : "unready",
         signers: signersReady ? "ready" : "unready",
+        sanctionsList: sanctionsListReady ? "ready" : "unready",
       },
       signers,
       operations,
       sales,
       // The OFAC list screened beside the oracle: its publish date and when
       // OFAC last confirmed it (docs/sanctions-screening.md).
-      screening: { sanctionsList: args.service.screeningListStatus() },
+      screening: { sanctionsList },
     });
   });
   router.get("/.well-known/daski-chain.json", async (_req, res, next) => {

@@ -72,6 +72,23 @@ describe("standard rail environment contract", () => {
       .dependencyCheckIntervalMs).toBe(2_147_483_647);
   });
 
+  it("reads the OFAC list settings within their bounds, refresh below maximum age", () => {
+    expect(loadStandardRailConfig(standardEnv()).sanctionsList).toEqual({
+      url: "https://sanctionslistservice.ofac.treas.gov/api/PublicationPreview/exports/SDN.XML",
+      refreshIntervalMs: 3_600_000,
+      maxAgeMs: 604_800_000,
+    });
+    expect(() => loadStandardRailConfig({ ...standardEnv(), STANDARD_RAIL_SANCTIONS_LIST_URL: "http://sanctions.example/SDN.XML" }))
+      .toThrow("STANDARD_RAIL_SANCTIONS_LIST_URL must be a credential-free HTTPS URL");
+    expect(() => loadStandardRailConfig({ ...standardEnv(), STANDARD_RAIL_SANCTIONS_LIST_REFRESH_MS: String(25 * 3_600_000) }))
+      .toThrow("STANDARD_RAIL_SANCTIONS_LIST_REFRESH_MS must be from 60000 to 86400000");
+    expect(() => loadStandardRailConfig({ ...standardEnv(), STANDARD_RAIL_SANCTIONS_LIST_MAX_AGE_MS: String(15 * 24 * 3_600_000) }))
+      .toThrow("STANDARD_RAIL_SANCTIONS_LIST_MAX_AGE_MS must be from 3600000 to 1209600000");
+    expect(() => loadStandardRailConfig({
+      ...standardEnv(), STANDARD_RAIL_SANCTIONS_LIST_REFRESH_MS: "7200000", STANDARD_RAIL_SANCTIONS_LIST_MAX_AGE_MS: "7200000",
+    })).toThrow("STANDARD_RAIL_SANCTIONS_LIST_REFRESH_MS must be below STANDARD_RAIL_SANCTIONS_LIST_MAX_AGE_MS");
+  });
+
   it("loads the first-class dynamic listing deployment policy", () => {
     const config = loadStandardRailConfig(standardEnv());
 

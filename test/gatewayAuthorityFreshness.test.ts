@@ -19,6 +19,7 @@ import { StandardRailCatalog } from "../src/standardRail/catalog.js";
 import type { StandardRailConfig } from "../src/standardRail/config.js";
 import type { DirectReputationReader } from "../src/standardRail/reputationReader.js";
 import { signEnvelope } from "../src/standardRail/signing.js";
+import { ofacFixtureFetch } from "./helpers/sanctionsList.js";
 
 // Exercise the production HTTP composition with real registration, authority,
 // evidence, and catalog code, without starting unrelated settlement workers.
@@ -245,6 +246,7 @@ async function setup(paymentRequired = true) {
     config, standardRailConfig: railConfig, pool,
     lifecycle: { isStopping: () => false } as never,
     rateLimitStore: { consumeRateLimitBucket: async () => ({ count: 0, resetAt: now }) },
+    sanctionsListFetch: ofacFixtureFetch,
   });
   stopGateway = gateway.standardRailStop;
   server = await new Promise<Server>((resolve) => {

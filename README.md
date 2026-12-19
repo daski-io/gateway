@@ -362,11 +362,12 @@ core groups are:
 - OFAC sanctions list, screened beside the oracle
   ([sanctions screening](docs/sanctions-screening.md)): optional
   `STANDARD_RAIL_SANCTIONS_LIST_URL` (default OFAC's `SDN.XML` export),
-  `STANDARD_RAIL_SANCTIONS_LIST_REFRESH_MS` (default 3,600,000, one hour) and
-  `STANDARD_RAIL_SANCTIONS_LIST_MAX_AGE_MS` (default 604,800,000, seven days:
-  a list OFAC has not confirmed for longer refuses screening). The gateway
-  needs outbound HTTPS to OFAC's Sanctions List Service and the storage it
-  redirects to.
+  `STANDARD_RAIL_SANCTIONS_LIST_REFRESH_MS` (default 3,600,000, one hour; at
+  most a day) and `STANDARD_RAIL_SANCTIONS_LIST_MAX_AGE_MS` (default
+  604,800,000, seven days; one hour to fourteen days, above the refresh: a list
+  OFAC has not confirmed for longer refuses screening). The gateway needs
+  outbound HTTPS to OFAC's Sanctions List Service and the storage it redirects
+  to; a first deployment that cannot reach it refuses to start.
 - RPC failover: a read runs as one observation on one endpoint, with any
   block it pins, trying `BASE_RPC_URL` first and each fallback in order. A
   deterministic answer (a revert that returned data, invalid params, an

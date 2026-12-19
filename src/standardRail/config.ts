@@ -7,7 +7,7 @@ import { assertNoDuplicateJsonKeys } from "./canonical.js";
 import { PAYER_ACCOUNT_TYPES, type PayerAccountType } from "./payerSignature.js";
 import { resolveFinalityTag, type FinalityTag } from "../util/finalityTag.js";
 import { loadGatewaySigners, type GatewaySigners } from "./signer.js";
-import { OFAC_SDN_XML_URL } from "./sanctionsList.js";
+import { OFAC_SDN_XML_URL, SANCTIONS_LIST_LIMITS } from "./sanctionsList.js";
 import type { StandardRailManifest } from "./types.js";
 
 export interface StandardRailConfig {
@@ -165,6 +165,11 @@ function integer(env: NodeJS.ProcessEnv, name: string, fallback: number): number
   if (!Number.isSafeInteger(value) || value <= 0) {
     throw new Error(`${name} must be a positive integer`);
   }
+  return value;
+}
+
+function bounded(value: number, name: string, min: number, max: number): number {
+  if (value < min || value > max) throw new Error(`${name} must be from ${min} to ${max}`);
   return value;
 }
 
@@ -359,6 +364,23 @@ export function loadStandardRailConfig(
       "PAYER_ACCOUNT_TYPES including contract on Base mainnet requires CONFORMANCE_EVIDENCE_RECORDED=1",
     );
   }
+  const sanctionsList = {
+    url: httpsUrl(
+      "STANDARD_RAIL_SANCTIONS_LIST_URL",
+      env.STANDARD_RAIL_SANCTIONS_LIST_URL?.trim() || OFAC_SDN_XML_URL,
+    ),
+    refreshIntervalMs: bounded(
+      integer(env, "STANDARD_RAIL_SANCTIONS_LIST_REFRESH_MS", DEFAULTS.sanctionsListRefreshMs),
+      "STANDARD_RAIL_SANCTIONS_LIST_REFRESH_MS", 60_000, SANCTIONS_LIST_LIMITS.maxRefreshIntervalMs,
+    ),
+    maxAgeMs: bounded(
+      integer(env, "STANDARD_RAIL_SANCTIONS_LIST_MAX_AGE_MS", DEFAULTS.sanctionsListMaxAgeMs),
+      "STANDARD_RAIL_SANCTIONS_LIST_MAX_AGE_MS", SANCTIONS_LIST_LIMITS.minMaxAgeMs, SANCTIONS_LIST_LIMITS.maxMaxAgeMs,
+    ),
+  };
+  if (sanctionsList.refreshIntervalMs >= sanctionsList.maxAgeMs) {
+    throw new Error("STANDARD_RAIL_SANCTIONS_LIST_REFRESH_MS must be below STANDARD_RAIL_SANCTIONS_LIST_MAX_AGE_MS");
+  }
   return {
     sandboxFacilitatorTransport,
     rpcReadMaxPerMinute: integer(env, "RPC_READ_MAX_PER_MINUTE", 300),
@@ -389,19 +411,7 @@ export function loadStandardRailConfig(
       sanctionsOracle: address(env, "STANDARD_RAIL_SANCTIONS_ORACLE"),
       sanctionsOracleRuntimeCodeHash: hash(env, "STANDARD_RAIL_SANCTIONS_ORACLE_RUNTIME_CODE_HASH"),
     },
-    sanctionsList: {
-      url: httpsUrl(
-        "STANDARD_RAIL_SANCTIONS_LIST_URL",
-        env.STANDARD_RAIL_SANCTIONS_LIST_URL?.trim() || OFAC_SDN_XML_URL,
-      ),
-      // Capped at the longest timer delay Node keeps; a longer one fires every millisecond.
-      refreshIntervalMs: Math.min(integer(
-        env,
-        "STANDARD_RAIL_SANCTIONS_LIST_REFRESH_MS",
-        DEFAULTS.sanctionsListRefreshMs,
-      ), 2_147_483_647),
-      maxAgeMs: integer(env, "STANDARD_RAIL_SANCTIONS_LIST_MAX_AGE_MS", DEFAULTS.sanctionsListMaxAgeMs),
-    },
+    sanctionsList,
     finalityConfirmations: integer(env, "STANDARD_RAIL_FINALITY_CONFIRMATIONS", DEFAULTS.finalityConfirmations),
     facilitatorTimeoutMs: integer(env, "STANDARD_RAIL_FACILITATOR_TIMEOUT_MS", DEFAULTS.facilitatorTimeoutMs),
     dispatchTimeoutMs: integer(env, "STANDARD_RAIL_DISPATCH_TIMEOUT_MS", DEFAULTS.dispatchTimeoutMs),

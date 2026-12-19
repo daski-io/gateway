@@ -187,6 +187,14 @@ describe("OFAC SDN document", () => {
       .toThrow("names no EVM address");
     expect(() => parseOfacSdnXml("<html>Service unavailable</html>")).toThrow("not a complete sdnList");
   });
+
+  it("refuses a layout it cannot fully read instead of dropping addresses", () => {
+    const document = sdnXml([{ uid: 1, ids: [eth(CLEAR), eth(MISSED_BY_ORACLE[0]!)] }]);
+    expect(() => parseOfacSdnXml(document.replace("<id>\n        <uid>101</uid>", "<id kind=\"x\">\n        <uid>101</uid>")))
+      .toThrow("declares 2 digital currency identifiers but 1 could be read");
+    expect(parseOfacSdnXml(sdnXml([{ uid: 1, ids: [eth(`0X${"AB".repeat(20)}`)] }])).addresses)
+      .toEqual([`0x${"ab".repeat(20)}`]);
+  });
 });
 
 describe("OFAC sanctions list", () => {
@@ -279,6 +287,36 @@ describe("OFAC sanctions list", () => {
 
     const stored = await pool.query("SELECT count(*)::int AS lists FROM standard_sanctions_lists");
     expect(stored.rows[0].lists).toBe(2);
+  });
+
+  it("downloads an unchanged publication again after a day, reports a day-old list as aging, and refuses an HTTP redirect", async () => {
+    const clock = { now: Date.parse("2026-12-18T20:00:00Z") };
+    const network = ofac({ publication: "p1", document: listOf([MISSED_BY_ORACLE[0]!]) });
+    const subject = list(network.fetch, clock);
+    await subject.refresh();
+    clock.now += 23 * HOUR;
+    await subject.refresh();
+    expect(network.state).toMatchObject({ probes: 2, downloads: 1 });
+    // The same storage location now holds a document naming another address.
+    network.state.document = listOf([MISSED_BY_ORACLE[1]!]);
+    clock.now += HOUR;
+    await subject.refresh();
+    expect(network.state).toMatchObject({ probes: 3, downloads: 2 });
+    await expect(subject.assertClear([MISSED_BY_ORACLE[1] as Address])).rejects.toThrow("SANCTIONS_ADDRESS_REJECTED");
+    const stored = await pool.query("SELECT fetched_at,verified_at FROM standard_sanctions_lists ORDER BY verified_at DESC LIMIT 1");
+    expect(stored.rows[0].fetched_at.toISOString()).toBe("2026-12-19T20:00:00.000Z");
+
+    network.state.fail = true;
+    clock.now += 25 * HOUR;
+    await expect(subject.refresh()).rejects.toThrow("fetch failed");
+    expect(subject.status()).toMatchObject({ state: "aging", ageSeconds: 25 * 3_600 });
+    await expect(subject.assertClear([CLEAR as Address])).resolves.toBeUndefined();
+
+    const insecure = list((async () => new Response(null, {
+      status: 302, headers: { location: "http://bucket.example/Published/p9/SDN.XML" },
+    })) as unknown as typeof fetch, clock);
+    await pool.query("DELETE FROM standard_sanctions_lists");
+    await expect(insecure.refresh()).rejects.toThrow("non-HTTPS location");
   });
 
   it("keeps the held list through failed or older downloads, and stops trusting it after the maximum age", async () => {

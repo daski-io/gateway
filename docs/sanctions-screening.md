@@ -26,28 +26,40 @@ retryable `503 SCREENING_UNAVAILABLE`.
 ## Keeping the list
 
 - **Stored.** Each distinct document OFAC served is kept in
-  `standard_sanctions_lists` with its sha256, publish date, record count and
-  addresses. A starting instance screens with the newest confirmed row, so a
-  restart or a new instance never waits for OFAC.
-- **Loaded before serving.** At start-up the gateway loads a usable list, for
-  at most 90 seconds, before it answers `/health/live`. A stored list
-  confirmed within the maximum age needs no OFAC read. Without one the
-  gateway still starts, refuses screening and tries OFAC every minute.
-- **Refreshed.** Hourly (`STANDARD_RAIL_SANCTIONS_LIST_REFRESH_MS`) the gateway
-  asks OFAC's export where the current publication is. When it redirects to
-  the publication already held, the list is confirmed without a download;
-  otherwise the new document is downloaded, checked and stored.
+  `standard_sanctions_lists` with its sha256, publish date, record count,
+  addresses, and when it was last downloaded and last confirmed. A starting
+  instance screens with the stored list of the newest publish date; while that
+  list is within the maximum age, a restart does not wait for OFAC.
+- **Loaded before serving.** At start-up the gateway loads a usable list before
+  `/health/live` answers, within 150 seconds of the process starting (at least
+  10 seconds), since migrations take from the same health check window. With
+  no list at all, stored or downloaded (a first deployment that cannot reach
+  OFAC), the gateway refuses to start: the deployment fails and the one serving
+  keeps selling.
+- **Refreshed.** Hourly (`STANDARD_RAIL_SANCTIONS_LIST_REFRESH_MS`, at most a
+  day) the gateway asks OFAC's export where the current publication is. When it
+  redirects to the publication already held, the list is confirmed without a
+  download, for at most a day: an unchanged publication is downloaded and
+  checked again daily. Otherwise the new document is downloaded, checked and
+  stored. While the list is missing or stale, OFAC is tried every minute.
 - **Checked.** A document must close its root element, carry a publish date,
-  hold exactly as many entries as its record count says and name at least one
-  EVM address; one older than the list held is refused. A refused or failed
-  download leaves the held list in place. Removals OFAC publishes apply.
-- **Trusted for a bounded time.** A list OFAC has not confirmed within
-  `STANDARD_RAIL_SANCTIONS_LIST_MAX_AGE_MS` (seven days by default) is not
-  trusted: screening refuses until OFAC is reached again.
+  hold exactly as many entries as its record count says, have every digital
+  currency identifier it declares readable, and name at least one EVM address.
+  One older than the list held is refused. A refused or failed download leaves
+  the held list in place. Redirects must stay on HTTPS. Removals OFAC publishes
+  apply; a list that drops over a fifth of the held addresses is logged as an
+  error.
+- **Trusted for a bounded time.** A list OFAC has not confirmed for over a day
+  is reported as `aging` and logged as an error at each failed refresh; it is
+  still used. One not confirmed within `STANDARD_RAIL_SANCTIONS_LIST_MAX_AGE_MS`
+  (seven days by default, one hour to fourteen days, above the refresh
+  interval) is `stale` and not trusted: screening refuses until OFAC is reached
+  again.
 
-`/health/ready` reports the list under `screening.sanctionsList`: its publish
-date, when OFAC last confirmed it, its age and the number of addresses. The
-dependency check behind readiness fails while no usable list is held.
+`/health/ready` reports the list under `screening.sanctionsList` (state,
+publish date, last confirmation, age, address count) and
+`dependencies.sanctionsList`. It is read live on every request: a stale or
+missing list makes the gateway unready at once.
 
 ## Not covered here
 
