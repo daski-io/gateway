@@ -207,6 +207,22 @@ describe("status answer reuse", () => {
     expect(providerFetch).toHaveBeenCalledTimes(2);
   });
 
+  it("refuses an answer a read stored after a buyer action began and moved the epoch", async () => {
+    // The read began on the order before the action; the action moved the
+    // epoch while the read waited on the provider.
+    const { order, providerFetch, store, payerRead } = setup();
+    (store as Record<string, unknown>).findByHandle = async () => ({ ...order });
+    providerFetch.mockImplementationOnce(async (...args: Parameters<typeof providerFetch>) => {
+      order.capabilityEpoch = 1;
+      return providerFetch.getMockImplementation()!(...args);
+    });
+
+    await payerRead();
+    await payerRead();
+
+    expect(providerFetch).toHaveBeenCalledTimes(2);
+  });
+
   it("checks and spends the payer's authorization on a reused answer, and keeps it from read capabilities", async () => {
     const { providerFetch, journal, payerRead, read } = setup();
 

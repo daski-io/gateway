@@ -14,8 +14,8 @@ import type { Hex } from "../types.js";
  *   authorized the same way (the payer's signature or a read capability, which
  *   a provider may answer differently);
  * - the order is still in the state the answer left it in, and its capability
- *   epoch has not moved (an input, cancellation or support request moves it,
- *   on any replica);
+ *   epoch has not moved (a completed input, cancellation or support request
+ *   moves it, on any replica);
  * - the stored operations are still at the answer's revision (the recovery
  *   worker stores every new revision its status checks hear of); and
  * - it is younger than `maxAgeMs`. That alone bounds what a provider can
@@ -119,6 +119,7 @@ export class StatusAnswerCache {
     const entry = this.entries.get(orderId);
     if (!entry) return null;
     if (
+      !this.fresh(entry, this.now()) ||
       entry.providerTaskId !== ask.providerTaskId ||
       entry.requestHash !== ask.requestHash ||
       entry.via !== ask.via ||

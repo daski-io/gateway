@@ -710,14 +710,14 @@ Asking the provider costs the gateway a signed lifecycle grant, so a status
 read may instead be answered from the provider's last verified answer for the
 order (`src/standardRail/statusAnswerCache.ts`). Reuse needs the same request
 and the same kind of authorization (the payer's signature or a read
-capability), the order in the same state with its capability epoch unmoved (an
-input, cancellation or support request moves it), and the provider's
+capability), the order in the same state with its capability epoch unmoved (a
+completed input, cancellation or support request moves it), and the provider's
 operations at the same revision (the recovery worker stores every new revision
 its status checks hear of). A reused answer is at most 30 seconds old, so
 whatever the provider changes without a new operations revision or order
 state (its own `state`, `inputRequest`, `documents`, `salesTax`, `shipment`)
-can lag by up to that, also on a fulfilled order, which recovery no longer
-checks; `operations.observedAt` says when the
+can lag by up to that, also on a fulfilled order, which recovery does not
+check; `operations.observedAt` says when the
 provider observed the answer. Each gateway replica keeps its own answers, and
 answers over 32 KiB are not kept. The gateway's own fields (`orderState`,
 `receipt`, `confirmationFinal`, `submission`) are read afresh every time, and
