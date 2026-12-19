@@ -705,6 +705,17 @@ one: a `DISPATCHED` order whose provider task has just failed reads as
 next step (read the status) does. `awaiting_input` is not `retryable`: reading
 again changes nothing until the payer answers.
 
+Asking the provider costs the gateway a signed lifecycle grant, so a repeated
+status read is answered from the provider's last verified answer while nothing
+has changed: the same order, request and kind of authorization (the payer's
+signature or a read capability), the order still in the same state, the
+provider's operations still at the same revision (the recovery worker stores
+every new one it hears of), and the answer under 30 seconds old. Any other
+order action drops it. The gateway's own fields (`orderState`, `receipt`,
+`confirmationFinal`, `submission`) are read afresh every time, and
+`operations.observedAt` says when the provider observed the answer
+(`src/standardRail/statusAnswerCache.ts`).
+
 An order in `INPUT_REQUIRED` also carries the provider's `inputRequest` on the
 payer-authorized status read and on the answer to an order input. It holds a
 summary, the cause and any known reason, and every field the provider has on
@@ -714,7 +725,9 @@ Withheld values (an SSN, dates of birth) are never shown back and must be
 provided again. The status read also lists the order's `documents`
 (`documentId`, `title`, `type`, `receivedAt`). Both carry the buyer's own data:
 the gateway validates them against `src/standardRail/orderStatusView.ts`,
-returns them only on those authorized reads, and never stores or logs them.
+returns them only on those authorized reads, and never writes them to its
+database or logs (a status answer stays in process memory for at most 30
+seconds, to answer the same order's next read).
 Every provider lifecycle POST sends `daski-order-status-view: 1`, and a provider
 adds them only then: a gateway released before them refuses any response key
 it does not know.
