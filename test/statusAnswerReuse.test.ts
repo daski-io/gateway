@@ -4,7 +4,7 @@ import type { Hex } from "viem";
 import { canonicalHash } from "../src/standardRail/canonical.js";
 import { COMMITTED_KEYS_ONLY } from "../src/standardRail/providerAuthority.js";
 import { issueReadCapability } from "../src/standardRail/readCapability.js";
-import { StandardRailService } from "../src/standardRail/service.js";
+import { providerStateAhead, StandardRailService } from "../src/standardRail/service.js";
 import { localGatewaySigners } from "../src/standardRail/signer.js";
 import { StatusAnswerCache, STATUS_ANSWER_MAX_AGE_MS } from "../src/standardRail/statusAnswerCache.js";
 import type { StandardOrderRecord } from "../src/standardRail/types.js";
@@ -155,6 +155,24 @@ describe("status answer reuse", () => {
       .toEqual(["status", "artifact", "status"]);
   });
 
+  it("does not serve an answer whose transition the order has not made yet", async () => {
+    // The transition lost to the recovery worker's lease: the next read must
+    // reach the provider's answer again so it can move the order then.
+    const { order, providerFetch, store, read, providerMoves } = setup();
+    providerMoves("input-required");
+    store.transition.mockImplementationOnce(async () => {
+      throw new Error("ORDER_TRANSITION_CONFLICT");
+    });
+    (store as Record<string, unknown>).findById = async () => order;
+
+    const first = await read();
+    const second = await read();
+
+    expect(first).toMatchObject({ state: "input-required", orderState: "DISPATCHED" });
+    expect(second).toMatchObject({ state: "input-required", orderState: "INPUT_REQUIRED" });
+    expect(providerFetch).toHaveBeenCalledTimes(2);
+  });
+
   it("asks the provider when the stored operations cannot be read", async () => {
     const { providerFetch, store, read } = setup();
 
@@ -163,6 +181,24 @@ describe("status answer reuse", () => {
     await read();
 
     expect(providerFetch).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("providerStateAhead", () => {
+  it.each([
+    ["input-required", "DISPATCHED", true],
+    ["input-required", "INPUT_REQUIRED", false],
+    ["working", "INPUT_REQUIRED", true],
+    ["working", "DISPATCHED", false],
+    ["completed", "DISPATCHED", true],
+    ["completed", "INPUT_REQUIRED", true],
+    ["completed", "FULFILLED", false],
+    ["failed", "DISPATCHED", true],
+    ["canceled", "INPUT_REQUIRED", true],
+    ["failed", "PROVIDER_FAILED", false],
+    ["submitted", "DISPATCHED", false],
+  ])("%s on %s: %s", (providerState, orderState, ahead) => {
+    expect(providerStateAhead(providerState, orderState)).toBe(ahead);
   });
 });
 

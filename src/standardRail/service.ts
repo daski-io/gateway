@@ -321,6 +321,20 @@ function authorizationValidBefore(payment: PaymentPayload): number {
   return seconds;
 }
 
+/**
+ * Whether a provider lifecycle state would still move an order in this state:
+ * the transitions `applyLifecycleResult` makes, which a remembered status
+ * answer must not skip. Keep the two in step.
+ */
+export function providerStateAhead(providerState: unknown, orderState: string): boolean {
+  if (providerState === "input-required") return orderState === "DISPATCHED";
+  if (providerState === "working") return orderState === "INPUT_REQUIRED";
+  if (providerState === "completed" || providerState === "failed" || providerState === "canceled") {
+    return orderState === "DISPATCHED" || orderState === "INPUT_REQUIRED";
+  }
+  return false;
+}
+
 export class StandardRailService {
   private readonly store: StandardRailStore;
   private readonly journal: StandardRailJournal;
@@ -1979,8 +1993,13 @@ export class StandardRailService {
       Boolean(args.readCapability),
     );
     const orderState = (result as { orderState?: unknown }).orderState;
+    const providerState = (result as { state?: unknown }).state;
     const revision = answerRevision(providerResult);
-    if (args.action === "status" && typeof orderState === "string" && revision !== null) {
+    // Only an answer the order has caught up with is served again: one whose
+    // transition lost to a fence or a concurrent driver must reach the next
+    // read's applyLifecycleResult, which moves the order then.
+    if (args.action === "status" && typeof orderState === "string" && revision !== null &&
+        !providerStateAhead(providerState, orderState)) {
       this.statusAnswers.remember(order.orderId, {
         providerTaskId: order.providerTaskId,
         requestHash,
