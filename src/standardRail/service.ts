@@ -130,6 +130,7 @@ import { issueReadCapability, verifyReadCapability } from "./readCapability.js";
 import { createX402OfferReceipt, x402PaymentResponse } from "./x402Receipt.js";
 import { getIntakeRequirements } from "./intake.js";
 import { StandardPurchaseResponses } from "./purchaseResponse.js";
+import { answerRevision, StatusAnswerCache, type StatusReadVia } from "./statusAnswerCache.js";
 import { ChainProviderAgentWallets, providerSignatureAccepted, type ProviderAgentWallets } from "./providerAuthority.js";
 import { ProviderApprovalStore } from "../providerApprovals/store.js";
 
@@ -320,6 +321,20 @@ function authorizationValidBefore(payment: PaymentPayload): number {
   return seconds;
 }
 
+/**
+ * Whether a provider lifecycle state would still move an order in this state:
+ * the transitions `applyLifecycleResult` makes, which a remembered status
+ * answer must not skip. Keep the two in step.
+ */
+export function providerStateAhead(providerState: unknown, orderState: string): boolean {
+  if (providerState === "input-required") return orderState === "DISPATCHED";
+  if (providerState === "working") return orderState === "INPUT_REQUIRED";
+  if (providerState === "completed" || providerState === "failed" || providerState === "canceled") {
+    return orderState === "DISPATCHED" || orderState === "INPUT_REQUIRED";
+  }
+  return false;
+}
+
 export class StandardRailService {
   private readonly store: StandardRailStore;
   private readonly journal: StandardRailJournal;
@@ -342,6 +357,7 @@ export class StandardRailService {
   private readonly payerSignature: PayerSignatureVerifier;
   private readonly reputationReader: DirectReputationReader;
   private readonly purchaseResponses = new StandardPurchaseResponses();
+  private statusAnswerCache?: StatusAnswerCache;
   private dependenciesReady = false;
   private locallyReady = false;
   private backgroundStarted = false;
@@ -767,6 +783,7 @@ export class StandardRailService {
   }
 
   async stop(): Promise<void> {
+    this.statusAnswerCache?.close();
     if (this.readinessInterval) clearInterval(this.readinessInterval);
     this.readinessInterval = null;
     if (this.dependencyInterval) clearInterval(this.dependencyInterval);
@@ -1904,6 +1921,16 @@ export class StandardRailService {
         phase: "dispatch",
         internalMessage: "PROVIDER_TASK_NOT_AVAILABLE",
       });
+    // A status read the provider already answered, with nothing changed since,
+    // is answered again without signing a new lifecycle grant (see
+    // statusAnswerCache.ts). Any other action may change the answer.
+    const statusReadVia = args.readCapability ? "read-capability" as const : "payer" as const;
+    if (args.action === "status") {
+      const reused = await this.reusableStatusAnswer(order, requestHash, statusReadVia);
+      if (reused) return this.lifecycleAnswer(order, reused, "status", args.handle, null);
+    } else {
+      this.statusAnswers.forget(order.orderId);
+    }
     const listing = order.listing;
     const grantIssuedAt = Math.floor(Date.now() / 1_000);
     const lifecycleGrant = await signEnvelope({
@@ -1966,10 +1993,66 @@ export class StandardRailService {
       args.request,
       Boolean(args.readCapability),
     );
+    const orderState = (result as { orderState?: unknown }).orderState;
+    const providerState = (result as { state?: unknown }).state;
+    const revision = answerRevision(providerResult);
+    // Only an answer the order has caught up with is served again: one whose
+    // transition lost to a fence or a concurrent driver must reach the next
+    // read's applyLifecycleResult, which moves the order then.
+    if (args.action === "status" && typeof orderState === "string" && revision !== null &&
+        !providerStateAhead(providerState, orderState)) {
+      this.statusAnswers.remember(order.orderId, {
+        providerTaskId: order.providerTaskId,
+        requestHash,
+        via: statusReadVia,
+        capabilityEpoch: order.capabilityEpoch,
+        response: providerResult as Record<string, unknown>,
+        revision,
+        orderState,
+      });
+    } else {
+      this.statusAnswers.forget(order.orderId);
+    }
     if (["input", "cancel", "support"].includes(args.action)) {
       await this.store.bumpCapabilityEpoch(order.orderId);
     }
     return result;
+  }
+
+  // Created on first use, so a service assembled without its constructor (as
+  // unit tests do) still has one.
+  private get statusAnswers(): StatusAnswerCache {
+    return this.statusAnswerCache ??= new StatusAnswerCache();
+  }
+
+  /**
+   * The provider's remembered status answer for this order, when it still
+   * describes it: asked the same way and with the same kind of authorization,
+   * the order's capability epoch unmoved, the order in the state the answer left
+   * it in, and the stored operations still at the answer's revision. The
+   * recovery worker stores every new revision it hears of, so a change the
+   * provider makes ends the reuse at the worker's next check.
+   */
+  private async reusableStatusAnswer(
+    order: StandardOrderRecord, requestHash: Hex, via: StatusReadVia,
+  ): Promise<Record<string, unknown> | null> {
+    const entry = this.statusAnswers.candidate(order.orderId, {
+      providerTaskId: order.providerTaskId!, requestHash, via, orderState: order.state,
+      capabilityEpoch: order.capabilityEpoch,
+    });
+    if (!entry) return null;
+    let storedRevision: number | null;
+    try {
+      storedRevision = (await this.store.loadOperations(order.orderId))?.operations.revision ?? null;
+    } catch (error) {
+      logger.warn("stored operations unreadable; asking the provider", { orderId: order.orderId, error });
+      storedRevision = null;
+    }
+    if (storedRevision !== entry.revision) {
+      this.statusAnswers.forget(order.orderId);
+      return null;
+    }
+    return entry.response;
   }
 
   /**
@@ -2141,9 +2224,22 @@ export class StandardRailService {
         order = await this.applyProviderState(order, "PROVIDER_FAILED", "provider_terminal_failed");
       }
     }
-    // Every order action answers with the order handle and the gateway's own
-    // order state beside the provider's lifecycle state, so a client can
-    // always recover from the handle alone.
+    return this.lifecycleAnswer(order, response as Record<string, unknown>, action, handle, deliverables);
+  }
+
+  /**
+   * Every order action answers with the order handle and the gateway's own
+   * order state beside the provider's lifecycle state, so a client can always
+   * recover from the handle alone. The gateway's fields are read now, also
+   * for a remembered status answer.
+   */
+  private async lifecycleAnswer(
+    order: StandardOrderRecord,
+    response: Record<string, unknown>,
+    action: "status" | "input" | "cancel" | "artifact" | "support",
+    handle: string,
+    deliverables: Deliverable[] | null,
+  ): Promise<Record<string, unknown>> {
     return {
       ...response,
       orderHandle: handle,

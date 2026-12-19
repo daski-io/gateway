@@ -665,7 +665,8 @@ and `operations.recovery`, while the original failed order and its Failed reputa
 outcome remain unchanged. A recovery the provider also records on chain is a
 separate recovery record that the reputation contract keeps beside that outcome
 (see [recovered orders](#recovered-orders)). Once the provider has a task for
-the order, status and artifact reads always obtain fresh provider evidence. When recovery or another request is working on
+the order, artifact reads always obtain fresh provider evidence, and status
+reads do unless a recent answer is reused (see below). When recovery or another request is working on
 the order at that moment, the provider's `state` can be ahead of `orderState`;
 `orderState` catches up on a later read or recovery pass.
 
@@ -705,6 +706,24 @@ one: a `DISPATCHED` order whose provider task has just failed reads as
 next step (read the status) does. `awaiting_input` is not `retryable`: reading
 again changes nothing until the payer answers.
 
+Asking the provider costs the gateway a signed lifecycle grant, so a status
+read may instead be answered from the provider's last verified answer for the
+order (`src/standardRail/statusAnswerCache.ts`). Reuse needs the same request
+and the same kind of authorization (the payer's signature or a read
+capability), the order in the same state with its capability epoch unmoved (a
+completed input, cancellation or support request moves it), and the provider's
+operations at the same revision (the recovery worker stores every new revision
+its status checks hear of). A reused answer is at most 30 seconds old, so
+whatever the provider changes without a new operations revision or order
+state (its own `state`, `inputRequest`, `documents`, `salesTax`, `shipment`)
+can lag by up to that, also on a fulfilled order, which recovery does not
+check; `operations.observedAt` says when the
+provider observed the answer. Each gateway replica keeps its own answers, and
+answers over 32 KiB are not kept. The gateway's own fields (`orderState`,
+`receipt`, `confirmationFinal`, `submission`) are read afresh every time, and
+an answer whose state the order has not reached yet is never reused, so
+`orderState` still catches up on the next read.
+
 An order in `INPUT_REQUIRED` also carries the provider's `inputRequest` on the
 payer-authorized status read and on the answer to an order input. It holds a
 summary, the cause and any known reason, and every field the provider has on
@@ -714,7 +733,9 @@ Withheld values (an SSN, dates of birth) are never shown back and must be
 provided again. The status read also lists the order's `documents`
 (`documentId`, `title`, `type`, `receivedAt`). Both carry the buyer's own data:
 the gateway validates them against `src/standardRail/orderStatusView.ts`,
-returns them only on those authorized reads, and never stores or logs them.
+returns them only on those authorized reads, and never writes them to its
+database or logs (a status answer stays in process memory for at most 30
+seconds, to answer the same order's next read).
 Every provider lifecycle POST sends `daski-order-status-view: 1`, and a provider
 adds them only then: a gateway released before them refuses any response key
 it does not know.
