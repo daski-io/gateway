@@ -5,6 +5,7 @@ import { baseSepolia } from "viem/chains";
 import type { StandardRailConfig } from "../src/standardRail/config.js";
 import { StandardChainEvidence } from "../src/standardRail/evidence.js";
 import type { FacilitatorNonceLock } from "../src/standardRail/facilitatorNonceLock.js";
+import { clearSanctionsList } from "./helpers/sanctionsList.js";
 
 const hash = (byte: string) => `0x${byte.repeat(64)}` as Hex;
 const splitter = "0x2222222222222222222222222222222222222222";
@@ -38,7 +39,7 @@ function harness(world: World, whileLocking: () => void = () => undefined) {
     signers: localGatewaySigners(`0x${"11".repeat(32)}`),
     finalityConfirmations: 12,
     manifest: { chainEvidencePolicy: { payload: { finalityBlockTimeSeconds: 2 } } },
-  } as unknown as StandardRailConfig, baseSepolia, nonceLock);
+  } as unknown as StandardRailConfig, baseSepolia, nonceLock, clearSanctionsList);
   const writeContract = vi.fn(async (): Promise<Hex> => {
     events.push("send");
     world.mined = covering;

@@ -132,6 +132,7 @@ import { getIntakeRequirements } from "./intake.js";
 import { StandardPurchaseResponses } from "./purchaseResponse.js";
 import { ChainProviderAgentWallets, providerSignatureAccepted, type ProviderAgentWallets } from "./providerAuthority.js";
 import { ProviderApprovalStore } from "../providerApprovals/store.js";
+import type { SanctionsListStatus } from "./sanctionsList.js";
 
 // How long a challenge's optional balance read waits for an RPC slot.
 const PREFLIGHT_BALANCE_WAIT_MS = 5_000;
@@ -820,6 +821,11 @@ export class StandardRailService {
     return value;
   }
 
+  /** The OFAC list screening uses, for /health/ready. */
+  screeningListStatus(): SanctionsListStatus {
+    return this.evidence.screeningListStatus();
+  }
+
   publicArtifact(hash: string): Promise<unknown | null> {
     return this.catalog.publicArtifact(hash);
   }
@@ -835,6 +841,7 @@ export class StandardRailService {
           this.railConfig.screeningPolicy.sanctionsOracle,
           this.railConfig.screeningPolicy.sanctionsOracleRuntimeCodeHash,
         );
+        await this.evidence.verifyScreeningList();
         this.dependenciesReady = true;
         if (this.readinessRetry) clearTimeout(this.readinessRetry);
         this.readinessRetry = null;

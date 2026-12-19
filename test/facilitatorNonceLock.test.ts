@@ -10,6 +10,7 @@ import {
 } from "../src/standardRail/facilitatorNonceLock.js";
 import type { StandardRailConfig } from "../src/standardRail/config.js";
 import { StandardReputationWorker } from "../src/standardRail/reputationWorker.js";
+import { clearSanctionsList } from "./helpers/sanctionsList.js";
 
 const privateKey = `0x${"01".repeat(32)}` as const;
 const address = "0x1111111111111111111111111111111111111111" as const;
@@ -60,7 +61,7 @@ describe("facilitator nonce coordination", () => {
       evidenceRpcUrls: ["https://rpc-a.example", "https://rpc-b.example"],
       signers: localGatewaySigners(privateKey),
       finalityConfirmations: 12,
-    } as unknown as StandardRailConfig, baseSepolia, nonceLock);
+    } as unknown as StandardRailConfig, baseSepolia, nonceLock, clearSanctionsList);
     Object.assign(evidence as unknown as { wallet: unknown; clients: unknown[] }, {
       wallet: {
         writeContract: vi.fn(async () => {

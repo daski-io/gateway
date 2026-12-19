@@ -62,6 +62,7 @@ const railConfig = {
   signers: localGatewaySigners(hash("a")),
   facilitatorBaseUrl: "https://facilitator.example",
   evidenceRpcUrls: ["https://rpc.example"],
+  sanctionsList: { url: "https://sanctions.invalid/SDN.XML", refreshIntervalMs: 3_600_000, maxAgeMs: 604_800_000 },
   splitterCreationCodeHash: keccak256(creationCode),
   splitterFactoryRuntimeCodeHash: hash("b"),
   dynamicListingPolicy: {

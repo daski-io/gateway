@@ -4,6 +4,7 @@ import { base } from "viem/chains";
 import { StandardChainEvidence } from "../src/standardRail/evidence.js";
 import { createContractVerificationEndpoint, createPayerSignatureVerifier } from "../src/standardRail/payerSignature.js";
 import type { Hex } from "viem";
+import { clearSanctionsList } from "./helpers/sanctionsList.js";
 const { startStub, policy, listing, PAYER, NONCE, TX, GROSS } =
   await import(new URL("./fixtures/releaseRpc.mjs", import.meta.url).href);
 
@@ -13,7 +14,7 @@ describe("concurrent paid proofs through actual viem and JSON-RPC", () => {
   try {
    const evidence=new StandardChainEvidence({evidenceRpcUrls:[stub.url],rpcReadMaxPerMinute:300,finalityConfirmations:5,
     environment:"mainnet",signers:localGatewaySigners(("0x"+"11".repeat(32)) as Hex),
-    manifest:{chainEvidencePolicy:{payload:policy}}} as never,base,{run:(work:()=>Promise<unknown>)=>work()} as never);
+    manifest:{chainEvidencePolicy:{payload:policy}}} as never,base,{run:(work:()=>Promise<unknown>)=>work()} as never, clearSanctionsList);
    const started=Date.now();
    await Promise.all(Array.from({length:count},async()=>{
     const order={payer:PAYER,grossAmount:GROSS.toString(),updatedAt:new Date()} as never;

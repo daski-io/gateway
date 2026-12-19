@@ -5,6 +5,7 @@ import { base } from "viem/chains";
 import { orderedRpcTransport } from "../src/rpc/orderedTransport.js";
 import { ViemRegistrationEvidenceVerifier } from "../src/serviceRegistration/evidence.js";
 import { StandardChainEvidence } from "../src/standardRail/evidence.js";
+import { clearSanctionsList } from "./helpers/sanctionsList.js";
 const { fetchStub, policy, listing, PAYER, NONCE, TX, GROSS, TOKEN, RECEIVER, ORACLE, ORACLE_CODE } =
   await import(new URL("./fixtures/releaseRpc.mjs", import.meta.url).href);
 
@@ -25,7 +26,7 @@ function endpoint() {
   const evidence = new StandardChainEvidence({ evidenceRpcUrls: [url], rpcReadMaxPerMinute: RATE,
     finalityConfirmations: 5, environment: "mainnet", signers: localGatewaySigners(("0x" + "11".repeat(32)) as Hex),
     manifest: { chainEvidencePolicy: { payload: policy } } } as never, base,
-    { run: (work: () => Promise<unknown>) => work() } as never);
+    { run: (work: () => Promise<unknown>) => work() } as never, clearSanctionsList);
   return { rpc, url, evidence };
 }
 

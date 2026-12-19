@@ -25,6 +25,7 @@ import { hasRequiredConfirmations } from "./finality.js";
 import type { StandardListing, StandardOrderRecord } from "./types.js";
 import { loadLogsPaged, loadNewestLogs } from "./chainLogPagination.js";
 import { LogScanPositions } from "./logScanPositions.js";
+import type { SanctionsListStatus, SanctionsScreeningList } from "./sanctionsList.js";
 import {
   assertActivationCheckpoint,
   compareEvidencePosition,
@@ -201,6 +202,9 @@ export class StandardChainEvidence {
     private readonly config: StandardRailConfig,
     chain: Chain,
     private readonly nonceLock: FacilitatorNonceLock,
+    // The OFAC list screened beside the oracle, which stopped updating after
+    // March 18, 2026: an account either one names is refused.
+    private readonly sanctionsList: SanctionsScreeningList,
   ) {
     this.clients = config.evidenceRpcUrls.map((url) => ({
       url,
@@ -364,6 +368,15 @@ export class StandardChainEvidence {
     };
   }
 
+  /** The OFAC list behind /health/ready: confirmed within its maximum age. */
+  verifyScreeningList(): Promise<void> {
+    return this.sanctionsList.ensureUsable();
+  }
+
+  screeningListStatus(): SanctionsListStatus {
+    return this.sanctionsList.status();
+  }
+
   async verifyScreeningOracle(
     oracle: Address,
     expectedRuntimeCodeHash: Hex,
@@ -446,6 +459,9 @@ export class StandardChainEvidence {
     }
     const unique = [...new Set(accounts.map((account) => getAddress(account).toLowerCase()))]
       .map((account) => getAddress(account));
+    // The list first: a listed account is refused without a chain read, and a
+    // list that cannot be trusted refuses like an oracle outage.
+    await this.sanctionsList.assertClear(unique);
     const observation = await this.observe("screening.assertNotSanctioned", async ({ client }) => {
       const head = await client.getBlockNumber();
       // Aggregate the per-account reads into one pinned eth_call; keyed RPC quota is the constraint.

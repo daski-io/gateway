@@ -233,6 +233,9 @@ export function createStandardMetaRouter(args: {
       signers,
       operations,
       sales,
+      // The OFAC list screened beside the oracle: its publish date and when
+      // OFAC last confirmed it (docs/sanctions-screening.md).
+      screening: { sanctionsList: args.service.screeningListStatus() },
     });
   });
   router.get("/.well-known/daski-chain.json", async (_req, res, next) => {

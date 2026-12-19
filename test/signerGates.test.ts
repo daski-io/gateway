@@ -13,6 +13,7 @@ import { StandardRailService } from "../src/standardRail/service.js";
 import { localGatewaySigners, SignerRefused, SignerUnavailable } from "../src/standardRail/signer.js";
 import type { StandardListing, StandardOrderRecord } from "../src/standardRail/types.js";
 import { logger } from "../src/util/logger.js";
+import { clearSanctionsList } from "./helpers/sanctionsList.js";
 
 const hash = (byte: string): Hex => `0x${byte.repeat(64)}` as Hex;
 const payer = getAddress(`0x${"22".repeat(20)}`);
@@ -181,7 +182,7 @@ describe("readiness", () => {
     const app = express();
     app.use(createStandardMetaRouter({ config: { catalogOperatorToken: token, x402Network: "eip155:84532", chainId: 84532 } as never,
       pool: { query: async () => ({ rows: [] }) } as never, lifecycle: { isStopping: () => false } as never, railConfig: {} as never,
-      service: { signerStatuses: statuses, areDependenciesReady: () => true,
+      service: { signerStatuses: statuses, areDependenciesReady: () => true, screeningListStatus: () => clearSanctionsList.status(),
         operationalHealth: async () => ({}), railProfileHash: hash("a"),
         salesOutage: { publicStatus: async () => ({ salesOpen: true }), operatorState: async () => ({ salesOpen: true, revision: 0 }) } } as never }));
     const url = await serve(app);

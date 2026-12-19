@@ -25,6 +25,7 @@ import type {
   StandardRailDispatchV2, StandardRailManifest,
 } from "../src/standardRail/types.js";
 import { deriveActionExecutionId } from "../src/standardRail/walletAuthorization.js";
+import { ofacFixtureFetch } from "./helpers/sanctionsList.js";
 
 // A gateway reads a manifest signed long before: the long-lived artifacts it
 // carries (rail and facilitator profiles, rail capability requirements, chain
@@ -295,7 +296,7 @@ async function startGateway(pool: Pool, manifest: StandardRailManifest, provider
   let bundle: StandardAppBundle;
   try {
     bundle = await createStandardApp({
-      config: loadConfig(env), standardRailConfig: loadStandardRailConfig(env), pool, a2aFetch: providers,
+      config: loadConfig(env), standardRailConfig: loadStandardRailConfig(env), pool, a2aFetch: providers, sanctionsListFetch: ofacFixtureFetch,
     });
   } finally {
     captured.mockRestore();

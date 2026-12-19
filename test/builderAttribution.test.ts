@@ -19,6 +19,7 @@ import { encodeReputationOperation, type RevokeConfirmationIntent } from "../src
 import { StandardReputationWorker } from "../src/standardRail/reputationWorker.js";
 import { GatewaySigner, localGatewaySigners, SignerRefused, type GatewaySigners } from "../src/standardRail/signer.js";
 import { logger } from "../src/util/logger.js";
+import { clearSanctionsList } from "./helpers/sanctionsList.js";
 
 const KEY = `0x${"11".repeat(32)}` as Hex;
 const account = privateKeyToAccount(KEY);
@@ -58,7 +59,7 @@ describe("releaseAll", () => {
     const nonceLock: FacilitatorNonceLock = { run: async <T>(work: () => Promise<T>) => work() };
     const instance = new StandardChainEvidence({
       evidenceRpcUrls: ["https://rpc-a.example"], signers, finalityConfirmations: 12,
-    } as unknown as StandardRailConfig, baseSepolia, nonceLock);
+    } as unknown as StandardRailConfig, baseSepolia, nonceLock, clearSanctionsList);
     Object.assign(instance as unknown as Record<string, unknown>, {
       wallet,
       clients: [{ host: "rpc-a.example", client: { getTransactionReceipt: vi.fn(async () => ({ status: "success", blockNumber: 2n })) } }],

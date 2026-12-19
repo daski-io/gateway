@@ -359,6 +359,14 @@ core groups are:
 - Evidence and screening: `BASE_RPC_URL`, optional `BASE_RPC_FALLBACK_URLS`,
   `STANDARD_RAIL_SPLITTER_FACTORY_RUNTIME_CODE_HASH`,
   `STANDARD_RAIL_SPLITTER_CREATION_CODE_HASH`, and `SANCTIONS_ORACLE_ADDRESS`.
+- OFAC sanctions list, screened beside the oracle
+  ([sanctions screening](docs/sanctions-screening.md)): optional
+  `STANDARD_RAIL_SANCTIONS_LIST_URL` (default OFAC's `SDN.XML` export),
+  `STANDARD_RAIL_SANCTIONS_LIST_REFRESH_MS` (default 3,600,000, one hour) and
+  `STANDARD_RAIL_SANCTIONS_LIST_MAX_AGE_MS` (default 604,800,000, seven days:
+  a list OFAC has not confirmed for longer refuses screening). The gateway
+  needs outbound HTTPS to OFAC's Sanctions List Service and the storage it
+  redirects to.
 - RPC failover: a read runs as one observation on one endpoint, with any
   block it pins, trying `BASE_RPC_URL` first and each fallback in order. A
   deterministic answer (a revert that returned data, invalid params, an

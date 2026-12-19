@@ -32,6 +32,7 @@ function service(overrides: { tokenCheck?: () => Promise<void> } = {}) {
     evidence: {
       verifyCanonicalToken: vi.fn(overrides.tokenCheck ?? (async () => undefined)),
       verifyScreeningOracle: vi.fn(async () => undefined),
+      verifyScreeningList: vi.fn(async () => undefined),
     },
     assetFederation: { activateAdmissions: vi.fn(async () => undefined) },
     warmPublicProjection: vi.fn(async () => undefined),
