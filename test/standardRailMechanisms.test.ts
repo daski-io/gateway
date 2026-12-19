@@ -13,6 +13,7 @@ import {
 import type { StandardRailConfig } from "../src/standardRail/config.js";
 import type { RegisterIntent } from "../src/standardRail/reputationOperation.js";
 import { StandardReputationWorker } from "../src/standardRail/reputationWorker.js";
+import { clearSanctionsList } from "./helpers/sanctionsList.js";
 
 const privateKey = `0x${"01".repeat(32)}` as const;
 const hash = (digit: string) => `0x${digit.repeat(64)}` as const;
@@ -110,7 +111,7 @@ describe("standard rail hardened mechanisms", () => {
       evidenceRpcUrls: ["https://rpc-a.example", "https://rpc-b.example"],
       signers: localGatewaySigners(privateKey),
       manifest: { chainEvidencePolicy: { payload: { maximumSourceLagBlocks: 4 } } },
-    } as unknown as StandardRailConfig, baseSepolia, unlockedFacilitatorNonceLock);
+    } as unknown as StandardRailConfig, baseSepolia, unlockedFacilitatorNonceLock, clearSanctionsList);
     // Screening reads through its own client, never the payment-proof one.
     const proofClient = new Proxy({}, { get: () => { throw new Error("screening used the payment-proof client"); } });
     Object.assign(evidence as unknown as { clients: unknown[]; screeningClients: unknown[] }, {

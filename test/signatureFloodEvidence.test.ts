@@ -13,6 +13,7 @@ import {
   createContractVerificationEndpoint,
   createPayerSignatureVerifier,
 } from "../src/standardRail/payerSignature.js";
+import { clearSanctionsList } from "./helpers/sanctionsList.js";
 const { startStub, policy, listing, PAYER, NONCE, TX, GROSS, TOKEN, ORACLE, ORACLE_CODE } =
   await import(new URL("./fixtures/releaseRpc.mjs", import.meta.url).href);
 
@@ -48,7 +49,7 @@ describe("payment proofs under a contract-signature verification flood and pre-p
       const evidence = new StandardChainEvidence({evidenceRpcUrls: [stub.url], rpcReadMaxPerMinute: DEFAULT_BUDGET,
         finalityConfirmations: 5, environment: "mainnet", signers: localGatewaySigners(("0x" + "11".repeat(32)) as Hex),
         manifest: {chainEvidencePolicy: {payload: policy}}} as never, base,
-        {run: (work: () => Promise<unknown>) => work()} as never);
+        {run: (work: () => Promise<unknown>) => work()} as never, clearSanctionsList);
       const callers = new AsyncLocalStorage<string>();
       const verifier = createPayerSignatureVerifier({
         accountTypes: ["eoa", "contract"], timeoutMs: VERIFY_TIMEOUT_MS,

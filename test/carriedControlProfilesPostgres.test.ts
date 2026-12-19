@@ -29,6 +29,7 @@ import type {
 } from "../src/standardRail/types.js";
 import { insertRegistration } from "./helpers/approvalRegistrations.js";
 import { hostedCard, hostedStandardRail } from "./helpers/hostedProvider.js";
+import { ofacFixtureFetch } from "./helpers/sanctionsList.js";
 
 // Control profiles across gateway starts. A gateway reads its manifest once,
 // when it starts, and stores every envelope of it; nothing deletes a stored
@@ -311,7 +312,7 @@ async function startGateway(
   let bundle: StandardAppBundle;
   try {
     bundle = await createStandardApp({
-      config: loadConfig(env), standardRailConfig: loadStandardRailConfig(env), pool, a2aFetch: sellerFetch,
+      config: loadConfig(env), standardRailConfig: loadStandardRailConfig(env), pool, a2aFetch: sellerFetch, sanctionsListFetch: ofacFixtureFetch,
     });
   } finally {
     captured.mockRestore();

@@ -21,6 +21,13 @@ import type { StandardRailConfig } from "./config.js";
  */
 const LOCK_POOL_SIZE = 12;
 const RATE_LIMIT_PRUNE_INTERVAL_MS = 60_000;
+/**
+ * How long after the process started the OFAC list may still be loading, well
+ * inside Railway's 180-second health check window (railway.json): migrations
+ * waiting on locks come out of the same budget.
+ */
+const SANCTIONS_LIST_STARTUP_BUDGET_MS = 150_000;
+const SANCTIONS_LIST_MIN_WARM_MS = 10_000;
 
 function quotedIdentifier(value: string): string {
   return `"${value.replaceAll('"', '""')}"`;
@@ -149,6 +156,7 @@ export async function createStandardApp(options: {
   pool?: Pool;
   federationPermitPool?: Pool;
   a2aFetch?: typeof fetch;
+  sanctionsListFetch?: typeof fetch;
 }): Promise<StandardAppBundle> {
   // Verify candidate artifacts before migrations or privilege changes.
   await verifyStandardRailManifest(options.standardRailConfig.manifest, {
@@ -203,7 +211,7 @@ export async function createStandardApp(options: {
   const ownsLockPool = options.pool === undefined;
   const lifecycle = new ApplicationLifecycle();
   const rateLimitStore = createRateLimitQueries(pool);
-  const { app, mcp, standardRailStart, standardRailStop } = await createStandardGatewayHttp({
+  const { app, mcp, standardRailStart, standardRailStop, warmSanctionsList } = await createStandardGatewayHttp({
     config: options.config,
     pool,
     federationPermitPool,
@@ -212,7 +220,20 @@ export async function createStandardApp(options: {
     standardRailConfig: options.standardRailConfig,
     rateLimitStore,
     a2aFetch: options.a2aFetch,
+    ...(options.sanctionsListFetch ? { sanctionsListFetch: options.sanctionsListFetch } : {}),
   });
+  // Railway moves traffic once /health/live answers, so the OFAC list loads
+  // first. A stored list confirmed within its maximum age needs no OFAC read.
+  // With no list at all (a first deployment that cannot reach OFAC), the
+  // gateway refuses to start: the deployment fails and the one serving keeps
+  // selling, instead of this one refusing every purchase.
+  const sanctionsList = await warmSanctionsList(Math.max(
+    SANCTIONS_LIST_MIN_WARM_MS,
+    SANCTIONS_LIST_STARTUP_BUDGET_MS - process.uptime() * 1_000,
+  ));
+  if (sanctionsList.state === "missing") {
+    throw new Error("No OFAC sanctions list could be loaded or downloaded; refusing to serve without one");
+  }
   // Rate-limit buckets are keyed by client address; under source-address
   // rotation the table otherwise grows at request throughput with nothing
   // reclaiming it.

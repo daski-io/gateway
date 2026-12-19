@@ -13,6 +13,7 @@ import { StandardRailService } from "../src/standardRail/service.js";
 import { localGatewaySigners, SignerRefused, SignerUnavailable } from "../src/standardRail/signer.js";
 import type { StandardListing, StandardOrderRecord } from "../src/standardRail/types.js";
 import { logger } from "../src/util/logger.js";
+import { clearSanctionsList } from "./helpers/sanctionsList.js";
 
 const hash = (byte: string): Hex => `0x${byte.repeat(64)}` as Hex;
 const payer = getAddress(`0x${"22".repeat(20)}`);
@@ -181,7 +182,7 @@ describe("readiness", () => {
     const app = express();
     app.use(createStandardMetaRouter({ config: { catalogOperatorToken: token, x402Network: "eip155:84532", chainId: 84532 } as never,
       pool: { query: async () => ({ rows: [] }) } as never, lifecycle: { isStopping: () => false } as never, railConfig: {} as never,
-      service: { signerStatuses: statuses, areDependenciesReady: () => true,
+      service: { signerStatuses: statuses, areDependenciesReady: () => true, screeningListStatus: () => clearSanctionsList.status(),
         operationalHealth: async () => ({}), railProfileHash: hash("a"),
         salesOutage: { publicStatus: async () => ({ salesOpen: true }), operatorState: async () => ({ salesOpen: true, revision: 0 }) } } as never }));
     const url = await serve(app);
@@ -198,6 +199,29 @@ describe("readiness", () => {
     const operator = await fetch(`${url}/health/ready`, { headers: { authorization: `Bearer ${token}` } });
     expect((await operator.json() as { signers: unknown[] }).signers[0])
       .toEqual({ role: "identity", backend: "privy", address: payer, status: "unhealthy", reason: "signature_refused", refusals: 1 });
+  });
+});
+
+describe("sanctions list readiness", () => {
+  it("is read live: an aging list is ready, a stale one fails readiness at once", async () => {
+    let state: "aging" | "stale" = "aging";
+    const app = express();
+    app.use(createStandardMetaRouter({ config: { catalogOperatorToken: "list-readiness-token-0123456789abcdef", x402Network: "eip155:84532", chainId: 84532 } as never,
+      pool: { query: async () => ({ rows: [] }) } as never, lifecycle: { isStopping: () => false } as never, railConfig: {} as never,
+      service: { signerStatuses: () => [], areDependenciesReady: () => true,
+        screeningListStatus: () => ({ ...clearSanctionsList.status(), state }),
+        operationalHealth: async () => ({}), railProfileHash: hash("a"),
+        salesOutage: { publicStatus: async () => ({ salesOpen: true }), operatorState: async () => ({ salesOpen: true, revision: 0 }) } } as never }));
+    const url = await serve(app);
+    const aging = await fetch(`${url}/health/ready`);
+    expect(aging.status).toBe(200);
+    expect(await aging.json()).toMatchObject({
+      dependencies: { sanctionsList: "ready" }, screening: { sanctionsList: { state: "aging", publishDate: "2026-12-18" } },
+    });
+    state = "stale";
+    const stale = await fetch(`${url}/health/ready`);
+    expect(stale.status).toBe(503);
+    expect(await stale.json()).toMatchObject({ status: "unready", dependencies: { sanctionsList: "unready" } });
   });
 });
 

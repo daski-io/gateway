@@ -24,6 +24,16 @@ for (const route of routes) {
 const facilitator = new URL(process.env.DASKI_PROOF_FACILITATOR_URL);
 assert.equal(facilitator.protocol,'https:');
 const allowedRpc = 'https://rpc.reliability.invalid/';
+// OFAC's SDN export, which the gateway screens against beside the oracle: a
+// complete one-entry document naming one EVM address no proof account uses.
+const sanctionsList = new URL(process.env.STANDARD_RAIL_SANCTIONS_LIST_URL
+  || 'https://sanctionslistservice.ofac.treas.gov/api/PublicationPreview/exports/SDN.XML').href;
+const sanctionsDocument = ['<?xml version="1.0" standalone="yes"?>',
+  '<sdnList xmlns="https://sanctionslistservice.ofac.treas.gov/api/PublicationPreview/exports/XML">',
+  '<publshInformation><Publish_Date>12/18/2026</Publish_Date><Record_Count>1</Record_Count></publshInformation>',
+  '<sdnEntry><uid>1</uid><lastName>STARTUP PROOF</lastName><sdnType>Entity</sdnType><idList><id><uid>2</uid>',
+  `<idType>Digital Currency Address - ETH</idType><idNumber>0x${'5d'.repeat(20)}</idNumber></id></idList></sdnEntry>`,
+  '</sdnList>',''].join('\n');
 const word = `0x${'0'.repeat(64)}`;
 function answer(request) {
   const [first, second] = request.params ?? [];
@@ -44,6 +54,10 @@ function answer(request) {
   return {jsonrpc:'2.0',id:request.id,result};
 }
 globalThis.fetch = async (url, options) => {
+  if (new URL(String(url)).href === sanctionsList) {
+    assert.ok(!options?.method || options.method === 'GET', 'only the sanctions list read is permitted');
+    return new Response(sanctionsDocument, {status:200, headers:{'content-type':'text/xml'}});
+  }
   assert.equal(new URL(String(url)).href, allowedRpc, 'unconfigured network request blocked');
   const input=JSON.parse(options.body);
   return Response.json(Array.isArray(input) ? input.map(answer) : answer(input));

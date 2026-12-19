@@ -11,6 +11,7 @@ import { createStandardRailRouter } from "../src/standardRail/routes.js";
 import { parseSalesOutageEnd, parseSalesOutageStart, SalesOutage } from "../src/standardRail/salesOutage.js";
 import { StandardRailStore } from "../src/standardRail/store.js";
 import type { Hex } from "../src/types.js";
+import { clearSanctionsList } from "./helpers/sanctionsList.js";
 
 const databaseUrl = process.env.DATABASE_URL_TEST ?? "postgresql://postgres:password@localhost:5433/daski_gateway_test";
 const serviceId = `0x${"ab".repeat(32)}`;
@@ -327,7 +328,7 @@ describe("outage answers on the purchase routes and readiness", () => {
     const app = express();
     app.use(createStandardMetaRouter({ config: { catalogOperatorToken: TOKEN, x402Network: "eip155:84532", chainId: 84532 } as never,
       pool, lifecycle: { isStopping: () => false } as never, railConfig: {} as never,
-      service: { salesOutage: outage, signerStatuses: () => [], areDependenciesReady: () => true,
+      service: { salesOutage: outage, signerStatuses: () => [], areDependenciesReady: () => true, screeningListStatus: () => clearSanctionsList.status(),
         operationalHealth: async () => ({}), railProfileHash: `0x${"aa".repeat(32)}` } as never }));
     const base = await serve(app);
     const open = await fetch(`${base}/health/ready`);

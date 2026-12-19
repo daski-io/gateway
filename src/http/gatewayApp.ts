@@ -19,6 +19,7 @@ import { ServiceRegistrationService } from "../serviceRegistration/service.js";
 import { ServiceRegistrationStore } from "../serviceRegistration/store.js";
 import { CdpStandardFacilitator } from "../standardRail/facilitator.js";
 import { StandardChainEvidence } from "../standardRail/evidence.js";
+import { OfacSanctionsList, type SanctionsListStatus } from "../standardRail/sanctionsList.js";
 import type { StandardRailConfig } from "../standardRail/config.js";
 import { PostgresFacilitatorNonceLock } from "../standardRail/facilitatorNonceLock.js";
 import { createStandardRailMcp } from "../standardRail/mcp.js";
@@ -47,6 +48,8 @@ export interface StandardGatewayHttpOptions {
   standardRailConfig: StandardRailConfig;
   rateLimitStore: RateLimitStore;
   a2aFetch?: typeof fetch;
+  /** Reaches OFAC for the sanctions list; tests answer with a fixture. */
+  sanctionsListFetch?: typeof fetch;
 }
 
 function requireStandardJson(
@@ -74,7 +77,14 @@ function requireStandardJson(
 
 export async function createStandardGatewayHttp(
   options: StandardGatewayHttpOptions,
-): Promise<{ app: Express; mcp: McpWiring | null; standardRailStart: () => void; standardRailStop: () => Promise<void> }> {
+): Promise<{
+  app: Express;
+  mcp: McpWiring | null;
+  standardRailStart: () => void;
+  standardRailStop: () => Promise<void>;
+  /** Loads the OFAC sanctions list before the gateway serves; never throws. */
+  warmSanctionsList: (timeoutMs: number) => Promise<SanctionsListStatus>;
+}> {
   const app = express();
   // The edge boundary decides who the client is before anything reads it:
   // every route then sees that client key through the request context.
@@ -103,10 +113,18 @@ export async function createStandardGatewayHttp(
     chain.id,
     options.standardRailConfig.signers.sender.address,
   );
+  const sanctionsList = new OfacSanctionsList({
+    pool: options.pool,
+    url: options.standardRailConfig.sanctionsList.url,
+    refreshIntervalMs: options.standardRailConfig.sanctionsList.refreshIntervalMs,
+    maxAgeMs: options.standardRailConfig.sanctionsList.maxAgeMs,
+    ...(options.sanctionsListFetch ? { fetch: options.sanctionsListFetch } : {}),
+  });
   const evidence = new StandardChainEvidence(
     options.standardRailConfig,
     chain,
     nonceLock,
+    sanctionsList,
   );
   const liveMarketplace = new ViemMarketplaceChainReader(
     options.config,
@@ -211,13 +229,19 @@ export async function createStandardGatewayHttp(
   return {
     app,
     mcp,
+    warmSanctionsList: async (timeoutMs) => {
+      await sanctionsList.warm(timeoutMs);
+      return sanctionsList.status();
+    },
     standardRailStart: () => {
       if (options.lifecycle.isStopping()) return;
+      sanctionsList.start();
       standardRail.startBackground();
       registrationService.start();
       providerApprovals.start();
     },
     standardRailStop: async () => {
+      sanctionsList.stop();
       await providerApprovals.stop();
       await registrationService.stop();
       await standardRail.stop();

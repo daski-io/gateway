@@ -5,6 +5,7 @@ import { baseSepolia } from "viem/chains";
 import type { StandardRailConfig } from "../src/standardRail/config.js";
 import { StandardChainEvidence } from "../src/standardRail/evidence.js";
 import type { FacilitatorNonceLock } from "../src/standardRail/facilitatorNonceLock.js";
+import { clearSanctionsList } from "./helpers/sanctionsList.js";
 
 const released = parseAbiItem("event Released(bytes32 indexed outcomeIdHash,uint64 indexed listingEpoch,uint64 indexed releaseSequence,bytes32 policyVersionHash,bytes32 listingCommitmentHash,uint256 grossAmount,uint256 providerNetAmount,uint256 daskiCommissionAmount)");
 const SPLITTER = getAddress("0x" + "5a".repeat(20));
@@ -33,7 +34,7 @@ function search(history: ReturnType<typeof releasedLog>[]) {
       log.topics[3] === pad(toHex(args.releaseSequence), { size: 32 }));
   });
   const evidence = new StandardChainEvidence({ evidenceRpcUrls: ["https://rpc-a.example"], signers: localGatewaySigners(`0x${"11".repeat(32)}`),
-    finalityConfirmations: 12 } as unknown as StandardRailConfig, baseSepolia, unusedLock);
+    finalityConfirmations: 12 } as unknown as StandardRailConfig, baseSepolia, unusedLock, clearSanctionsList);
   const previousRelease = (current: ReturnType<typeof releasedLog>, sequence: bigint) =>
     (evidence as unknown as { previousRelease(...args: unknown[]): Promise<{ blockNumber: bigint; releaseSequence: bigint } | null> })
       .previousRelease({ getLogs }, SPLITTER, ACTIVATION, 0n,

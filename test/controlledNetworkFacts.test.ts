@@ -17,6 +17,18 @@ describe('isolated runtime proof RPC facts', () => {
       expect(result.error).toBeUndefined(); expect(result.status).toBe(0); expect(result.stdout).toBe(String(code.length));
     } finally {rmSync(directory,{recursive:true,force:true});}
   });
+  it('answers the OFAC SDN export with a complete document the gateway accepts', () => {
+    const directory=mkdtempSync(join(tmpdir(),'gateway-sanctions-file-test-'));
+    try {
+      const path=join(directory,'facts.json');
+      writeFileSync(path,JSON.stringify({schemaVersion:1,blockNumber:'0x1',code:{},storage:{},calls:{}}),{mode:0o600});
+      const result=spawnSync(process.execPath,['--import',resolve('scripts/reliability/controlled-network.mjs'),'--import','tsx','--input-type=module','-e',
+        `const {parseOfacSdnXml}=await import(${JSON.stringify(resolve('src/standardRail/sanctionsList.ts'))});const response=await fetch('https://sanctionslistservice.ofac.treas.gov/api/PublicationPreview/exports/SDN.XML',{redirect:'manual'});process.stdout.write(JSON.stringify(parseOfacSdnXml(await response.text()).addresses));`],
+        {encoding:'utf8',env:{PATH:process.env.PATH,DASKI_ISOLATED_STARTUP_PROOF:'1',DASKI_PROOF_RPC_FACTS_PATH:path,DASKI_PROOF_FACILITATOR_URL:'https://facilitator.example.invalid'}});
+      expect(result.error).toBeUndefined(); expect(result.stderr).toBe(''); expect(result.status).toBe(0);
+      expect(JSON.parse(result.stdout)).toEqual(['0x'+'5d'.repeat(20)]);
+    } finally {rmSync(directory,{recursive:true,force:true});}
+  });
   it('rejects an oversized facts file before loading the runtime', () => {
     const directory=mkdtempSync(join(tmpdir(),'gateway-rpc-size-test-'));
     try {
