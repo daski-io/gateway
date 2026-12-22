@@ -67,8 +67,9 @@ function federation(
 
 // The pool, with every COMMIT on a checked-out client first noting the
 // transaction id the committing transaction holds. Only a transaction with
-// one waits for a WAL flush when it commits.
-function commitXids(pool: Pool): { pool: Pool; xids: Array<string | null> } {
+// one waits for a WAL flush when it commits; `flush`, when given, stands for
+// that wait, so a test can hold it as a storage write stall does.
+function commitXids(pool: Pool, flush?: () => Promise<void>): { pool: Pool; xids: Array<string | null> } {
   const xids: Array<string | null> = [];
   const probed = {
     query: pool.query.bind(pool),
@@ -78,8 +79,10 @@ function commitXids(pool: Pool): { pool: Pool; xids: Array<string | null> } {
         release: (error?: Error | boolean) => client.release(error),
         query: async (text: string, values?: unknown[]) => {
           if (text === "COMMIT") {
-            xids.push((await client.query<{ xid: string | null }>(
-              "SELECT pg_current_xact_id_if_assigned()::text AS xid")).rows[0]!.xid);
+            const { xid } = (await client.query<{ xid: string | null }>(
+              "SELECT pg_current_xact_id_if_assigned()::text AS xid")).rows[0]!;
+            xids.push(xid);
+            if (xid !== null) await flush?.();
           }
           return client.query(text, values);
         },
@@ -90,7 +93,7 @@ function commitXids(pool: Pool): { pool: Pool; xids: Array<string | null> } {
 }
 
 describe("servicing-admission activation against PostgreSQL", () => {
-  it("checks the current admission read-only without a transaction id", async () => {
+  it("holds a transaction id only when it writes", async () => {
     const schema = `servicing_read_${randomUUID().replaceAll("-", "")}`;
     const bootstrap = createPool({ connectionString: databaseUrl, max: 1 });
     await bootstrap.query(`CREATE SCHEMA "${schema}"`);
@@ -108,11 +111,57 @@ describe("servicing-admission activation against PostgreSQL", () => {
       await service.activateAdmissions({ readOnly: true });
       expect(probe.xids).toEqual([null]);
 
-      // Activation itself still locks the row it may replace.
+      // The background pass runs every few minutes and almost never has
+      // anything to change; then its commit must not wait either.
       await service.activateAdmissions();
-      expect(probe.xids).toHaveLength(2);
-      expect(probe.xids[1]).not.toBeNull();
+      expect(probe.xids).toEqual([null, null]);
+
+      // A missing target is written, and so is a new admission.
+      await pool.query("DELETE FROM standard_asset_action_targets WHERE provider_agent_id='1'");
+      await service.activateAdmissions();
+      expect(probe.xids).toHaveLength(3);
+      expect(probe.xids[2]).not.toBeNull();
+      expect((await pool.query("SELECT provider_agent_id,target_epoch::int FROM standard_asset_action_targets")).rows)
+        .toEqual([{ provider_agent_id: "1", target_epoch: 1 }]);
+      const next = admission({ providerAgentId: "1", epoch: 1, catalogEpoch: 2,
+        catalogHash: hash("4"), previousAdmissionHash: canonicalHash(active), enabled: true });
+      const advancing = federation(probe.pool, [active, next]);
+      await advancing.setTarget({ requestId: "xid-target-test", providerAgentId: "1", expectedEpoch: 1, targetEpoch: 2 });
+      await advancing.activateAdmissions();
+      expect(probe.xids).toHaveLength(5);
+      expect(probe.xids[4]).not.toBeNull();
+      expect((await advancing.targetStatus("1")).currentEpoch).toBe(2);
     } finally {
+      await pool.end();
+      await bootstrap.query(`DROP SCHEMA "${schema}" CASCADE`).catch(() => undefined);
+      await bootstrap.end();
+    }
+  }, 60_000);
+
+  it("answers the read-only check while storage writes stall a background pass", async () => {
+    const schema = `servicing_stall_${randomUUID().replaceAll("-", "")}`;
+    const bootstrap = createPool({ connectionString: databaseUrl, max: 1 });
+    await bootstrap.query(`CREATE SCHEMA "${schema}"`);
+    const pool = createPool({ connectionString: databaseUrl, searchPath: `${schema},public`, max: 2 });
+    let endStall = () => {};
+    const stall = new Promise<void>(resolve => { endStall = resolve; });
+    let background: Promise<void> | undefined;
+    try {
+      await runMigrations(pool);
+      const active = admission({ providerAgentId: "1", epoch: 1,
+        previousAdmissionHash: hash("0"), enabled: true });
+      await federation(pool, [active]).activateAdmissions();
+
+      const stalled = commitXids(pool, () => stall);
+      background = federation(stalled.pool, [active]).activateAdmissions();
+      background.catch(() => undefined);
+      await expect.poll(() => stalled.xids.length).toBe(1);
+      // A background commit waiting on storage would still hold the
+      // provider's advisory lock, and this check would end in a lock timeout.
+      await federation(pool, [active]).activateAdmissions({ readOnly: true });
+    } finally {
+      endStall();
+      await background?.catch(() => undefined);
       await pool.end();
       await bootstrap.query(`DROP SCHEMA "${schema}" CASCADE`).catch(() => undefined);
       await bootstrap.end();
