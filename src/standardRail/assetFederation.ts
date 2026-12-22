@@ -82,18 +82,22 @@ export class StandardAssetFederation {
         await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))", [
           `standard:servicing-admission:${providerAgentId}`,
         ]);
-        // Every admission writer holds the advisory lock above (the retirement
-        // guard trigger takes it too), so a read-only check needs no row lock.
-        // One would give the check a transaction id, and its commit would wait
-        // for a WAL flush: /health/live runs this check, and on 2026-10-13
-        // storage write stalls held it for up to 15 s.
+        // Every admission writer must hold the advisory lock above (the guard
+        // triggers take it for any row that becomes or stays current; a write
+        // that only clears one must take it itself, as this method does), so
+        // this read needs no row lock. One
+        // would give the transaction an id, and its commit would hold the
+        // advisory lock until a WAL flush. A pass that changes nothing must
+        // not wait on storage: /health/live and wallet asset requests take the
+        // same lock, and storage write stalls have lasted from 15 s
+        // (2026-10-13) to two minutes (2026-12-22).
         const current = await client.query<{
           admission_hash: Buffer;
           canonical_admission: SignedEnvelope<ProviderServicingAdmissionV1>;
         }>(
           `SELECT admission_hash,canonical_admission
              FROM standard_provider_servicing_admissions
-            WHERE provider_agent_id=$1 AND current=true${options.readOnly ? "" : " FOR UPDATE"}`,
+            WHERE provider_agent_id=$1 AND current=true`,
           [providerAgentId],
         );
         let active: SignedEnvelope<ProviderServicingAdmissionV1> | null = current.rows[0]?.canonical_admission ?? null;
@@ -115,8 +119,10 @@ export class StandardAssetFederation {
           continue;
         }
         let wrote = false;
-        await client.query(`INSERT INTO standard_asset_action_targets(provider_agent_id,target_epoch)
-          VALUES($1,$2) ON CONFLICT(provider_agent_id) DO NOTHING`, [providerAgentId, ceiling]);
+        if (!desired.rows[0]) {
+          await client.query(`INSERT INTO standard_asset_action_targets(provider_agent_id,target_epoch)
+            VALUES($1,$2) ON CONFLICT(provider_agent_id) DO NOTHING`, [providerAgentId, ceiling]);
+        }
         for (const admission of admissions.sort((left, right) =>
           left.payload.actionCatalogEpoch - right.payload.actionCatalogEpoch)) {
           if (admission.payload.actionCatalogEpoch > ceiling) continue;
