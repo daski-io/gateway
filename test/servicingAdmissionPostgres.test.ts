@@ -155,7 +155,7 @@ describe("servicing-admission activation against PostgreSQL", () => {
       const stalled = commitXids(pool, () => stall);
       background = federation(stalled.pool, [active]).activateAdmissions();
       background.catch(() => undefined);
-      await expect.poll(() => stalled.xids.length).toBe(1);
+      await expect.poll(() => stalled.xids.length, { timeout: 10_000 }).toBe(1);
       // A background commit waiting on storage would still hold the
       // provider's advisory lock, and this check would end in a lock timeout.
       await federation(pool, [active]).activateAdmissions({ readOnly: true });

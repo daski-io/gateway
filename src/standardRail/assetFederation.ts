@@ -82,8 +82,10 @@ export class StandardAssetFederation {
         await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))", [
           `standard:servicing-admission:${providerAgentId}`,
         ]);
-        // Every admission writer holds the advisory lock above (the retirement
-        // guard trigger takes it too), so this read needs no row lock. One
+        // Every admission writer must hold the advisory lock above (the guard
+        // triggers take it for any row that becomes or stays current; a write
+        // that only clears one must take it itself, as this method does), so
+        // this read needs no row lock. One
         // would give the transaction an id, and its commit would hold the
         // advisory lock until a WAL flush. A pass that changes nothing must
         // not wait on storage: /health/live and wallet asset requests take the
