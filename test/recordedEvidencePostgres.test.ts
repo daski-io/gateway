@@ -16,6 +16,7 @@ vi.mock("../src/standardRail/reputationOrders.js", () => ({
 const databaseUrl = process.env.DATABASE_URL_TEST ??
   "postgresql://postgres:password@localhost:5433/daski_gateway_test";
 const CHAIN_ID = 84_532;
+const LISTING = { deadlinePolicy: { settlementEvidenceSeconds: 900, releaseEvidenceSeconds: 900 } };
 const word = (n: number) => `0x${n.toString(16).padStart(64, "0")}` as Hex;
 
 /** One release event's proof, worded by the endpoint and version that observed it. */
@@ -86,7 +87,7 @@ describe("a chain event proven again for the same order (postgres)", () => {
       evidenceHash: canonicalHash(canonicalEvidence), canonicalEvidence, sources: ["rpc-a"] };
     await journal.recordEvidence(id, "deposit", deposit, CHAIN_ID);
     await journal.recordEvidence(id, "release", first, CHAIN_ID);
-    const paid = { orderId: id, orderKey: word(1), state: "DEPOSIT_FINAL", canonicalRequest: {}, updatedAt: new Date() } as unknown as StandardOrderRecord;
+    const paid = { orderId: id, orderKey: word(1), state: "DEPOSIT_FINAL", canonicalRequest: {}, listing: LISTING, updatedAt: new Date() } as unknown as StandardOrderRecord;
     const transition = vi.fn(async (value: StandardOrderRecord, state: string, _reason: string, changes: object, _work: object) =>
       ({ ...value, state, ...changes }) as StandardOrderRecord);
     const dispatch = vi.fn(async (..._args: unknown[]) => undefined);
@@ -94,7 +95,6 @@ describe("a chain event proven again for the same order (postgres)", () => {
       appConfig: { chainId: CHAIN_ID }, railConfig: {}, journal, dispatch,
       store: { findById: async () => paid, transition },
       assertRailFence: async () => undefined,
-      listing: async () => ({ deadlinePolicy: { releaseEvidenceSeconds: 900 } }),
       evidence: { releaseAndProve: async () => again },
     }) as { resumePaidOrder(order: StandardOrderRecord): Promise<void> };
     await service.resumePaidOrder(paid);
@@ -102,5 +102,31 @@ describe("a chain event proven again for the same order (postgres)", () => {
     expect(transition.mock.calls[0]).toMatchObject([{ orderId: id }, "RELEASE_FINAL", "release_evidence_recovered",
       { releaseEvidenceHash: first.evidenceHash }, { releaseEvidenceHash: first.evidenceHash }]);
     expect(dispatch.mock.calls[0]![4]).toMatchObject({ release: { evidenceHash: first.evidenceHash } });
+  });
+
+  it("accepts a recovered deposit under the recorded proof's hash", async () => {
+    const id = await order();
+    const deposit = (source: string) => {
+      const canonicalEvidence = { kind: "deposit", orderId: id, observations: [{ source }] };
+      return { transactionHash: word(0xd0 + orders), blockNumber: 100n, blockHash: word(100), transactionIndex: 1, logIndex: 1,
+        evidenceHash: canonicalHash(canonicalEvidence), canonicalEvidence, sources: [source] };
+    };
+    const first = deposit("rpc-a"), again = deposit("rpc-b");
+    await journal.recordEvidence(id, "deposit", first, CHAIN_ID);
+    const paid = { orderId: id, state: "FACILITATOR_CONFIRMED", settlementTxHash: first.transactionHash, listing: LISTING,
+      updatedAt: new Date() } as unknown as StandardOrderRecord;
+    const transition = vi.fn(async (value: StandardOrderRecord, state: string, _reason: string, changes: object) =>
+      ({ ...value, state, ...changes }) as StandardOrderRecord);
+    const releaseAndProve = vi.fn(async (_args: { deposit: unknown }) => { throw new Error("stop-before-release"); });
+    const service = Object.assign(Object.create(StandardRailService.prototype), {
+      appConfig: { chainId: CHAIN_ID }, railConfig: {}, journal,
+      store: { findById: async () => paid, transition },
+      assertRailFence: async () => undefined, paymentNonce: () => word(5),
+      evidence: { proveDeposit: async () => again, releaseAndProve },
+    }) as { resumePaidOrder(order: StandardOrderRecord): Promise<void> };
+    await expect(service.resumePaidOrder(paid)).rejects.toThrow("stop-before-release");
+    expect(transition.mock.calls[0]).toMatchObject([{ orderId: id }, "DEPOSIT_FINAL", "deposit_evidence_recovered",
+      { depositEvidenceHash: first.evidenceHash }]);
+    expect(releaseAndProve.mock.calls[0]![0].deposit).toEqual(first);
   });
 });
