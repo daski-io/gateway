@@ -284,6 +284,38 @@ describe("payer signature verification: the contract path", () => {
     expect(fallback.calls).toEqual([]);
   });
 
+  // Nothing else in the process handles a rejected read, so one left without a
+  // handler ends the gateway.
+  it.each(["code", "call"] as const)("handles a %s read that fails after the deadline passed while it was sent", async (late) => {
+    const unhandled: unknown[] = [];
+    const record = (reason: unknown) => { unhandled.push(reason); };
+    process.on("unhandledRejection", record);
+    const start = Date.now();
+    let now = start;
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+    try {
+      const calls: string[] = [];
+      const failsLate = () => {
+        now = start + 60_000;
+        return new Promise<never>((_resolve, reject) => { setTimeout(() => reject(new Error("aborted read")), 5); });
+      };
+      // Not vi.fn: it handles the promises it returns, which would hide the fault.
+      const client: ContractVerificationClient = {
+        getCode: () => { calls.push("code"); return late === "code" ? failsLate() : Promise.resolve("0x6001"); },
+        call: () => { calls.push("call"); return failsLate(); },
+      };
+      await expect(verifier({ endpoints: [{ host: "a", client }] })
+        .verifyPayerTypedData({ payer: CONTRACT, typedData, signature: opaque }))
+        .rejects.toMatchObject({ code: "SIGNATURE_VERIFICATION_UNAVAILABLE", retryable: true, requiresNewSignature: false });
+      expect(calls.at(-1)).toBe(late);
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(unhandled).toEqual([]);
+    } finally {
+      clock.mockRestore();
+      process.off("unhandledRejection", record);
+    }
+  });
+
   it("bounds concurrent contract verifications with the process-wide semaphore", async () => {
     let releaseFirst!: () => void;
     const gate = new Promise<void>((resolve) => { releaseFirst = resolve; });

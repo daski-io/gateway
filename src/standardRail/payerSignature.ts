@@ -229,7 +229,14 @@ export function isExplicitCallFailure(error: unknown): boolean {
   return explicit !== null;
 }
 
+/**
+ * Waits for a read that has already been sent, until the deadline. The caller
+ * then aborts it, so it can still reject once nobody waits for it: it is
+ * handled from the start, also when the deadline passed while it was sent. An
+ * unhandled rejection would end the process.
+ */
 async function withinDeadline<T>(deadline: number, work: Promise<T>): Promise<T> {
+  work.catch(() => undefined);
   const remaining = deadline - Date.now();
   if (remaining <= 0) throw new VerificationDeadlineExceeded();
   let timer: NodeJS.Timeout | undefined;
@@ -241,7 +248,6 @@ async function withinDeadline<T>(deadline: number, work: Promise<T>): Promise<T>
     return await Promise.race([work, expiry]);
   } finally {
     if (timer) clearTimeout(timer);
-    work.catch(() => undefined);
   }
 }
 
