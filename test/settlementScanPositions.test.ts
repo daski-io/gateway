@@ -1,6 +1,8 @@
 // A used authorization with no AuthorizationUsed event (a cancelled nonce)
 // is scanned on every recovery visit until its order closes. The first visit
-// scans the listing's whole history; later visits only the newer blocks.
+// scans the listing's whole history here, where the order is as old as the
+// listing (orderScanStart.test.ts has recent orders); later visits only the
+// newer blocks.
 import { describe, expect, it, vi } from "vitest";
 import { StandardChainEvidence } from "../src/standardRail/evidence.js";
 import { LOG_SCAN_OVERLAP_BLOCKS, LogScanPositions } from "../src/standardRail/logScanPositions.js";
@@ -67,9 +69,9 @@ function harness() {
 }
 
 const find = (evidence: StandardChainEvidence, forNonce: `0x${string}` = nonce) =>
-  evidence.findSettlementTransaction({ listing, payer, nonce: forNonce });
+  evidence.findSettlementTransaction({ listing, payer, nonce: forNonce, orderCreatedAt: new Date(0) });
 const unpaid = (evidence: StandardChainEvidence) =>
-  evidence.proveAuthorizationUnpaid({ token, payer, nonce, validBefore: 5_000, fromBlock: 101n });
+  evidence.proveAuthorizationUnpaid({ token, payer, nonce, validBefore: 5_000, fromBlock: 101n, orderCreatedAt: new Date(0) });
 
 describe("the settlement search of a cancelled authorization", () => {
   it("scans the whole history first, then only the blocks after the last scan with a reorg overlap", async () => {

@@ -1238,6 +1238,7 @@ export class StandardRailService {
           listing,
           payer: getAddress(order.payer!),
           nonce,
+          orderCreatedAt: order.createdAt,
         });
         if (transactionHash) {
           try {
@@ -1290,6 +1291,7 @@ export class StandardRailService {
               token: getAddress(listing.commitment.payload.canonicalToken), payer: getAddress(order.payer!),
               nonce, validBefore: this.paymentAuthorizationValidBefore(order),
               fromBlock: BigInt(listing.manifest.payload.splitterActivationBlockNumber) + 1n,
+              orderCreatedAt: order.createdAt,
               onObserved: observation => this.releaseSales.recordObservation(order!.orderId, observation),
             });
             if (!terminal) return;
