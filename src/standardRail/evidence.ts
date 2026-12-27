@@ -680,16 +680,23 @@ export class StandardChainEvidence {
         splitter,
         releaseSequence: releaseReference.releaseSequence,
       });
+      const checkpoint = await this.releaseCheckpoint(client, {
+        token: getAddress(commitmentView.canonicalToken),
+        splitter,
+        blockNumber: args.deposit.blockNumber - 1n,
+        startingReleaseSequence,
+        release,
+      });
       const previous = await this.previousRelease(
         client,
         splitter,
-        activationBlockNumber,
-        BigInt(manifest.splitterStartingReleaseSequence),
+        checkpoint.blockNumber,
+        checkpoint.releaseSequence,
         release,
         maximumPageEvents,
       );
       const creditLogs = await this.boundedLogs({
-        fromBlock: previous?.blockNumber ?? activationBlockNumber + 1n,
+        fromBlock: previous?.blockNumber ?? checkpoint.blockNumber + 1n,
         toBlock: receipt.blockNumber,
         maxEvents: maximumPageEvents,
         load: (fromBlock, toBlock) => client.getLogs({
@@ -724,9 +731,9 @@ export class StandardChainEvidence {
         grossAmount: BigInt(args.order.grossAmount),
       });
       const result = verifyReleaseInterval({
-        activationBlockNumber,
-        startingTokenBalance,
-        startingReleaseSequence,
+        checkpointBlockNumber: checkpoint.blockNumber,
+        checkpointTokenBalance: checkpoint.tokenBalance,
+        checkpointReleaseSequence: checkpoint.releaseSequence,
         deposit,
         release,
         previousRelease: previous,
@@ -755,7 +762,9 @@ export class StandardChainEvidence {
         providerNetAmount: result.providerNetAmount.toString(),
         daskiCommissionAmount: result.daskiCommissionAmount.toString(),
         releaseSequence: release.releaseSequence.toString(),
-        initialBalance: (previous ? 0n : startingTokenBalance).toString(),
+        // The splitter's balance where the interval starts: after the previous
+        // release, or at the end of the block before the deposit.
+        initialBalance: (previous ? 0n : checkpoint.tokenBalance).toString(),
         interval: result.interval.map((credit) => ({
           blockNumber: credit.blockNumber.toString(),
           blockHash: credit.blockHash,
@@ -886,28 +895,59 @@ export class StandardChainEvidence {
     };
   }
 
+  /**
+   * The splitter's balance and release sequence at the end of the block before
+   * the deposit, where the release's accounting starts. Reading back to the
+   * previous release instead grew with the time since the listing's last sale:
+   * 43 log windows a day, twice per order, at five blocks a second. On
+   * 2026-12-27 that filled the sandbox endpoint's read budget for eight minutes.
+   *
+   * The splitter's verified code pays out its whole balance on each release,
+   * moves the token at no other time and numbers releases one by one. So when
+   * the sequence here is already the release's predecessor, no release lies
+   * between this block and the release, and the balance is every earlier credit
+   * the release pays out. A lower sequence puts the predecessor in the
+   * deposit's block or later, where `previousRelease` requires its event. The
+   * release's own gross amount must still equal the balance plus every credit
+   * (`verifyReleaseInterval`), so a wrong balance is refused, not recorded.
+   */
+  private async releaseCheckpoint(
+    client: (typeof this.clients)[number]["client"],
+    args: { token: Address; splitter: Address; blockNumber: bigint; startingReleaseSequence: bigint; release: ReleasedEvidence },
+  ): Promise<{ blockNumber: bigint; tokenBalance: bigint; releaseSequence: bigint }> {
+    const { blockNumber } = args;
+    const [tokenBalance, releaseSequence] = await Promise.all([
+      client.readContract({ address: args.token, abi: erc20Abi,
+        functionName: "balanceOf", args: [args.splitter], blockNumber }),
+      client.readContract({ address: args.splitter, abi: splitterAbi,
+        functionName: "releaseSequence", blockNumber }),
+    ]);
+    if (releaseSequence < args.startingReleaseSequence || releaseSequence >= args.release.releaseSequence)
+      throw new Error("Release sequence checkpoint does not precede the release");
+    return { blockNumber, tokenBalance, releaseSequence };
+  }
+
+  /** The release before `release`, or null when the checkpoint already follows it. */
   private async previousRelease(
     client: (typeof this.clients)[number]["client"],
     splitter: Address,
-    activationBlock: bigint,
-    startingReleaseSequence: bigint,
+    checkpointBlock: bigint,
+    checkpointReleaseSequence: bigint,
     release: ReleasedEvidence,
     maximumPageEvents: number,
   ): Promise<ReleasedEvidence | null> {
-    if (release.releaseSequence === startingReleaseSequence + 1n) return null;
-    if (release.releaseSequence <= startingReleaseSequence + 1n) {
-      throw new Error("Release sequence is outside the activated history");
+    if (release.releaseSequence === checkpointReleaseSequence + 1n) return null;
+    if (release.releaseSequence <= checkpointReleaseSequence + 1n) {
+      throw new Error("Release sequence is outside the checkpointed history");
     }
     // The splitter's verified code numbers releases one by one, so the
     // predecessor is the newest earlier release with the previous sequence.
-    // Searching down from this release costs windows back to it, not to the
-    // activation: a full scan grew with the listing's age (52 windows per
-    // order on the sandbox, 2026-10-10).
+    // It lies between the checkpoint and this release.
     const isPredecessor = (event: ReleasedEvidence) =>
       event.releaseSequence === release.releaseSequence - 1n &&
       compareEvidencePosition(event, release) < 0;
     const raw = await loadNewestLogs({
-      fromBlock: activationBlock + 1n,
+      fromBlock: checkpointBlock + 1n,
       toBlock: release.blockNumber,
       maximumPageEvents,
       load: (fromBlock, toBlock) => client.getLogs({
