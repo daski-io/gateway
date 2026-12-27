@@ -70,6 +70,8 @@ const unpaid = (evidence: StandardChainEvidence) => evidence.proveAuthorizationU
 /** An error as viem raises it for a JSON-RPC answer. */
 const nodeError = (code: number, details: string) =>
   Object.assign(new Error("RPC Request failed."), { name: "RpcRequestError", shortMessage: "RPC Request failed.", version: "2", code, details });
+const httpError = (status?: number) =>
+  Object.assign(new Error("HTTP request failed."), { name: "HttpRequestError", shortMessage: "HTTP request failed.", version: "2", status });
 
 beforeEach(() => { vi.spyOn(Date, "now").mockReturnValue(NOW); });
 afterEach(() => { vi.restoreAllMocks(); });
@@ -118,9 +120,38 @@ describe("the settlement search of a recent order on an old listing", () => {
     expect(h.ranges()[0]).toEqual([101n, 10_100n]);
   });
 
-  it("fails the visit instead of loading an overloaded endpoint with the whole history", async () => {
+  it.each([
+    ["refuses it", httpError(403)],
+    ["times out on it", Object.assign(new Error("timed out"), { name: "TimeoutError" })],
+  ])("starts at the activation when the endpoint %s", async (_case, failure) => {
     const h = harness({ name: "AuthorizationUsed", blockNumber: ORDER_BLOCK + 50n });
-    h.state.failure = nodeError(-32005, "rate limit exceeded");
+    h.state.failure = failure;
+    expect(await find(h.evidence)).toBe(settlement);
+    expect(h.ranges()[0]).toEqual([101n, 10_100n]);
+  });
+
+  it("finds a payment the endpoint's log index shows only minutes after its state does", async () => {
+    const h = harness({ name: "AuthorizationUsed", blockNumber: HEAD - 10n });
+    const indexed = h.chain.events.splice(0);
+    expect(await find(h.evidence)).toBeNull();
+    // Four minutes of visits, 30 seconds apart, before the index catches up.
+    for (let visit = 0; visit < 8; visit += 1) {
+      h.chain.head += 150n;
+      expect(await find(h.evidence)).toBeNull();
+    }
+    h.chain.events.push(...indexed);
+    h.chain.head += 150n;
+    expect(await find(h.evidence)).toBe(settlement);
+  });
+
+  it.each([
+    ["rate-limited", nodeError(-32005, "rate limit exceeded")],
+    ["failing", httpError(503)],
+    ["unreachable", httpError()],
+    ["locally queued-out", Object.assign(new Error("queue full"), { name: "RpcQueueUnavailableError" })],
+  ])("fails the visit instead of loading a %s endpoint with the whole history", async (_case, failure) => {
+    const h = harness({ name: "AuthorizationUsed", blockNumber: ORDER_BLOCK + 50n });
+    h.state.failure = failure;
     await expect(find(h.evidence)).rejects.toBe(h.state.failure);
     expect(h.client.getLogs).not.toHaveBeenCalled();
     h.state.failure = undefined;

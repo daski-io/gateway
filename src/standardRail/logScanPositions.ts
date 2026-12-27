@@ -1,12 +1,13 @@
 /**
  * Blocks a later scan re-reads below the last block an earlier scan found no
- * match at or below. Base makes a block every two seconds, so this is five
- * minutes: far more than the 12 confirmations the gateway accepts as final
- * for a deposit and than Base's usual safe-head lag, which covers reorgs and
- * an endpoint whose log index trails its head. A 30-second revisit still
- * reads its range in one request.
+ * match at or below. Base makes five blocks a second, so this is five
+ * minutes: far more than the confirmations the gateway accepts as final for a
+ * deposit and than Base's usual safe-head lag, which covers reorgs and an
+ * endpoint whose log index trails its head. A first scan can end within a
+ * second of its head (orderScanStart), so nothing else allows for that lag.
+ * A 30-second revisit still reads its range in one request.
  */
-export const LOG_SCAN_OVERLAP_BLOCKS = 150n;
+export const LOG_SCAN_OVERLAP_BLOCKS = 1_500n;
 const MAXIMUM_POSITIONS = 10_000;
 
 /**

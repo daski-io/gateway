@@ -29,6 +29,7 @@ const listing = {
   requestSchema: { type: "object", properties: {}, additionalProperties: false },
   purchaseReadiness: null,
   commitment: { payload: { canonicalToken: `0x${"33".repeat(20)}`, outcomeId: "outcome" } },
+  manifest: { payload: { splitterActivationBlockNumber: "100" } },
   deadlinePolicy: { settlementEvidenceSeconds: 900, releaseEvidenceSeconds: 900 },
 } as unknown as StandardListing;
 
@@ -43,6 +44,7 @@ function claimedOrder(state: StandardOrderRecord["state"]): StandardOrderRecord 
     listing,
     depositEvidenceHash: null,
     settlementTxHash: null,
+    createdAt: new Date(Date.now() - 60_000),
     updatedAt: new Date(),
   } as unknown as StandardOrderRecord;
 }
@@ -374,7 +376,25 @@ describe("settlement during a sales outage", () => {
     });
     await expect(recovery(paused()).resumePaidOrder(order)).resolves.toBeUndefined();
     expect(findSettlementTransaction).toHaveBeenCalledOnce();
+    expect(findSettlementTransaction).toHaveBeenCalledWith(expect.objectContaining({ orderCreatedAt: order.createdAt }));
     const open = { assertOpen: vi.fn(async () => undefined), status: vi.fn(async () => ({ salesOpen: true })) };
     await expect(recovery(open).resumePaidOrder(order)).rejects.toThrow("Settlement authorization is not final");
+  });
+
+  it("asks for a parked order's cancellation from the order's own creation", async () => {
+    const order = { ...claimedOrder("VERIFIED"), encryptedPaymentPayload: Buffer.from("x"), paymentPayloadHash: hash("a") };
+    const proveAuthorizationUnpaid = vi.fn(async () => null);
+    const service = harness({
+      releaseSales: { isParked: vi.fn(async () => true) },
+      assertRailFence: vi.fn(async () => undefined),
+      resumePreSettlement: vi.fn(async (value: StandardOrderRecord) => value),
+      paymentNonce: vi.fn(() => hash("6")),
+      paymentAuthorizationValidBefore: vi.fn(() => Math.floor(Date.now() / 1_000) + 600),
+      store: { findById: vi.fn(async () => order) },
+      journal: { settlementRecord: vi.fn(async () => null) },
+      evidence: { findSettlementTransaction: vi.fn(async () => null), proveAuthorizationUnpaid },
+    });
+    await service.resumePaidOrder(order);
+    expect(proveAuthorizationUnpaid).toHaveBeenCalledWith(expect.objectContaining({ fromBlock: 101n, orderCreatedAt: order.createdAt }));
   });
 });

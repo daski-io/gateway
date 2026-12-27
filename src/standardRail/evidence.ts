@@ -608,10 +608,11 @@ export class StandardChainEvidence {
   /**
    * The block a search for a used authorization's event reads from: just
    * below its last clean scan, or on a first search shortly before the order.
-   * An endpoint that answers but not with the authorization's earlier state
-   * leaves the search at `origin`, so no event can be missed. One that is
-   * overloaded or unreachable fails the visit, as any other read here does:
-   * the whole history would only load it further.
+   * An endpoint that cannot give the authorization's earlier state (none
+   * kept, a refusal, too slow) leaves the search at `origin`, so no event can
+   * be missed. A failure of the moment fails the visit, as at any other read
+   * here, and the failover retries it: the whole history would only load the
+   * endpoint further.
    */
   private async authorizationScanFrom(
     client: (typeof this.clients)[number]["client"],
@@ -629,12 +630,9 @@ export class StandardChainEvidence {
         }) === false,
       });
     } catch (error) {
-      const failure = classifyRpcFailure(error);
-      if (
-        failure.kind === "backoff" || failure.kind === "local" ||
-        ["network", "http_5xx", "http_status"].includes(failure.reason)
-      ) throw error;
-      logger.warn("authorization search reads the listing's whole history", { reason: failure.reason });
+      const { reason } = classifyRpcFailure(error);
+      if (["rate_limited", "queue", "aborted", "network", "http_5xx"].includes(reason)) throw error;
+      logger.warn("authorization search reads the listing's whole history", { reason });
       return args.origin;
     }
   }

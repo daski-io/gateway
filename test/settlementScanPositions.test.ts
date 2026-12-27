@@ -103,20 +103,20 @@ describe("the settlement search of a cancelled authorization", () => {
     expect(h.ranges()).toEqual([[25_101n - LOG_SCAN_OVERLAP_BLOCKS, 25_125n]]);
   });
 
-  it("finds a settlement that appears 50 blocks below the last clean scan, inside the overlap", async () => {
+  it("finds a settlement that appears 1,400 blocks below the last clean scan, inside the overlap", async () => {
     const h = harness();
     expect(await find(h.evidence)).toBeNull();
     // A reorg, or an endpoint whose log index trailed its head, shows an
     // event below the block the first scan found nothing at or below.
-    h.used(25_100n - 50n);
+    h.used(25_100n - 1_400n);
     h.chain.head = 25_115n;
     expect(await find(h.evidence)).toBe(settlement);
   });
 
-  it("misses one that appears 200 blocks below the last clean scan, past the overlap (the bound)", async () => {
+  it("misses one that appears 1,600 blocks below the last clean scan, past the overlap (the bound)", async () => {
     const h = harness();
     expect(await find(h.evidence)).toBeNull();
-    h.used(25_100n - 200n);
+    h.used(25_100n - 1_600n);
     h.chain.head = 25_115n;
     // Only a reorg or index lag deeper than LOG_SCAN_OVERLAP_BLOCKS hides it.
     // The order is not labeled unpaid: its used authorization sends it to
@@ -241,12 +241,12 @@ describe("log scan positions", () => {
 
   it("forgets the least recently scanned order past its bound", () => {
     const positions = new LogScanPositions(2);
-    positions.noMatchThrough("first", 1_000n);
-    positions.noMatchThrough("second", 1_000n);
-    positions.noMatchThrough("first", 1_010n);
-    positions.noMatchThrough("third", 1_000n);
+    positions.noMatchThrough("first", 5_000n);
+    positions.noMatchThrough("second", 5_000n);
+    positions.noMatchThrough("first", 5_010n);
+    positions.noMatchThrough("third", 5_000n);
     expect(positions.fromBlock("second", 1n)).toBe(1n);
-    expect(positions.fromBlock("first", 1n)).toBe(1_011n - LOG_SCAN_OVERLAP_BLOCKS);
-    expect(positions.fromBlock("third", 1n)).toBe(1_001n - LOG_SCAN_OVERLAP_BLOCKS);
+    expect(positions.fromBlock("first", 1n)).toBe(5_011n - LOG_SCAN_OVERLAP_BLOCKS);
+    expect(positions.fromBlock("third", 1n)).toBe(5_001n - LOG_SCAN_OVERLAP_BLOCKS);
   });
 });
