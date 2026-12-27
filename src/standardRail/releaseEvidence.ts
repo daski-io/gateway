@@ -128,13 +128,13 @@ export function assertActivationCheckpoint(args: {
 
 function insideInterval(
   event: PositionedEvidence,
-  activationBlockNumber: bigint,
+  checkpointBlockNumber: bigint,
   previous: ReleasedEvidence | null,
   current: ReleasedEvidence,
 ): boolean {
   const afterBoundary = previous
     ? compareEvidencePosition(event, previous) > 0
-    : event.blockNumber > activationBlockNumber;
+    : event.blockNumber > checkpointBlockNumber;
   return afterBoundary && compareEvidencePosition(event, current) < 0;
 }
 
@@ -148,10 +148,16 @@ function sortedUnique<T extends PositionedEvidence>(values: readonly T[]): T[] {
   return sorted;
 }
 
+/**
+ * This order's share of a release. With a previous release the accounting
+ * starts strictly after it, from zero. Without one it starts at the end of the
+ * checkpoint block, from the splitter's balance there; the checkpoint's release
+ * sequence must then be this release's predecessor.
+ */
 export function verifyReleaseInterval(args: {
-  activationBlockNumber: bigint;
-  startingTokenBalance: bigint;
-  startingReleaseSequence: bigint;
+  checkpointBlockNumber: bigint;
+  checkpointTokenBalance: bigint;
+  checkpointReleaseSequence: bigint;
   deposit: TransferEvidence;
   release: ReleasedEvidence;
   previousRelease: ReleasedEvidence | null;
@@ -172,27 +178,27 @@ export function verifyReleaseInterval(args: {
   daskiCommissionAmount: bigint;
 } {
   if (
-    args.release.blockNumber <= args.activationBlockNumber ||
-    args.release.releaseSequence <= args.startingReleaseSequence ||
+    args.release.blockNumber <= args.checkpointBlockNumber ||
+    args.release.releaseSequence <= args.checkpointReleaseSequence ||
     !Number.isSafeInteger(args.commissionBps) ||
     args.commissionBps <= 0 ||
     args.commissionBps >= 10_000
-  ) throw new Error("Release is outside the activated sequence boundary");
+  ) throw new Error("Release is outside the checkpoint's sequence boundary");
   if (args.previousRelease) {
     if (
       args.previousRelease.releaseSequence + 1n !== args.release.releaseSequence ||
-      args.previousRelease.releaseSequence < args.startingReleaseSequence ||
-      args.previousRelease.blockNumber <= args.activationBlockNumber ||
+      args.previousRelease.releaseSequence < args.checkpointReleaseSequence ||
+      args.previousRelease.blockNumber <= args.checkpointBlockNumber ||
       compareEvidencePosition(args.previousRelease, args.release) >= 0
     ) throw new Error("Previous release boundary is invalid");
   } else if (
-    args.release.releaseSequence !== args.startingReleaseSequence + 1n
-  ) throw new Error("First activated release sequence is not contiguous");
+    args.release.releaseSequence !== args.checkpointReleaseSequence + 1n
+  ) throw new Error("Release sequence does not follow the checkpoint");
 
   const interval = sortedUnique(args.credits.filter((event) =>
     insideInterval(
       event,
-      args.activationBlockNumber,
+      args.checkpointBlockNumber,
       args.previousRelease,
       args.release,
     )
@@ -206,7 +212,7 @@ export function verifyReleaseInterval(args: {
     throw new Error("Release interval omits the receipt-bound deposit");
   }
   const targetIndex = interval.indexOf(targets[0]!);
-  const baseline = args.previousRelease ? 0n : args.startingTokenBalance;
+  const baseline = args.previousRelease ? 0n : args.checkpointTokenBalance;
   const cumulativeBefore = interval
     .slice(0, targetIndex)
     .reduce((sum, event) => sum + event.value, baseline);
@@ -225,7 +231,7 @@ export function verifyReleaseInterval(args: {
   const boundedPayouts = args.payoutTransfers.filter((event) =>
     insideInterval(
       event,
-      args.activationBlockNumber,
+      args.checkpointBlockNumber,
       args.previousRelease,
       args.release,
     )

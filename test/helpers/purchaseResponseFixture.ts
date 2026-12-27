@@ -73,7 +73,7 @@ export function purchaseHarness(stage: Stage = "settlement") {
       const first = !settleInvoked; settleInvoked = true; return first;
     }),
     recordSettlement: vi.fn(async () => undefined),
-    recordEvidence: vi.fn(async () => undefined),
+    recordEvidence: vi.fn(async (_orderId: string, _kind: string, proof: unknown) => proof),
   };
   const facilitator = {
     verify: vi.fn(async () => ({ isValid: true, payer })),

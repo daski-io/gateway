@@ -78,9 +78,9 @@ function verify(args: {
   payouts: TransferEvidence[];
 }) {
   return verifyReleaseInterval({
-    activationBlockNumber: 100n,
-    startingTokenBalance: 50n,
-    startingReleaseSequence: 7n,
+    checkpointBlockNumber: 100n,
+    checkpointTokenBalance: 50n,
+    checkpointReleaseSequence: 7n,
     deposit: args.deposit,
     release: args.current,
     previousRelease: args.previous,

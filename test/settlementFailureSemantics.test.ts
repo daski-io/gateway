@@ -280,7 +280,7 @@ describe("recovery of a deposit proven on chain without a facilitator settle rec
       },
       journal: {
         settlementRecord: vi.fn(async () => null),
-        recordEvidence: vi.fn(async () => undefined),
+        recordEvidence: vi.fn(async (_orderId: string, _kind: string, proof: unknown) => proof),
         loadEvidence: vi.fn(async () => ({ evidenceHash: hash("8") })),
       },
       evidence: {

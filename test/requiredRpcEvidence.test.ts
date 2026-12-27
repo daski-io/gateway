@@ -74,7 +74,7 @@ describe("required evidence through the bounded RPC transport",()=>{
    const result=await finish(evidence.releaseAndProve({listing:listing as never,order:{payer,grossAmount:"1000000"} as never,
      deposit:{transactionHash:depositTx,blockNumber:101n,blockHash:hash(101),transactionIndex:0,logIndex:0} as never}));
    expect(result).toMatchObject({transactionHash:releaseTx,providerNetAmount:975000n,daskiCommissionAmount:25000n,releaseSequence:1n});
-   expect(calls.filter(call=>call==="readContract")).toHaveLength(11);
+   expect(calls.filter(call=>call==="readContract")).toHaveLength(13);
   }finally{vi.useRealTimers();}
  });
  it.each([50,200])("verifies a paid splitter registration at 300/min and %i ms latency",async latency=>{

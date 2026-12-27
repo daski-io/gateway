@@ -1241,16 +1241,10 @@ export class StandardRailService {
         });
         if (transactionHash) {
           try {
-            const externalDeposit = await this.evidence.proveDeposit({
-              order,
-              listing,
-              transactionHash,
-              paymentNonce: nonce,
-            });
-            await this.journal.recordEvidence(
+            const externalDeposit = await this.journal.recordEvidence(
               order.orderId,
               "deposit",
-              externalDeposit,
+              await this.evidence.proveDeposit({ order, listing, transactionHash, paymentNonce: nonce }),
               this.appConfig.chainId,
             );
             const proven = {
@@ -1361,7 +1355,7 @@ export class StandardRailService {
         });
         return;
       }
-      await this.journal.recordEvidence(order.orderId, "deposit", deposit, this.appConfig.chainId);
+      deposit = await this.journal.recordEvidence(order.orderId, "deposit", deposit, this.appConfig.chainId);
       order = await this.store.transition(order, "DEPOSIT_FINAL", "deposit_evidence_recovered", {
         settlementTxHash: transactionHash,
         depositEvidenceHash: deposit.evidenceHash,
@@ -1372,10 +1366,9 @@ export class StandardRailService {
     if (order.state === "DEPOSIT_FINAL") {
       try {
         const depositOrder = order;
-        const release = await this.evidence.releaseAndProve({
+        const release = await this.journal.recordEvidence(order.orderId, "release", await this.evidence.releaseAndProve({
           order: depositOrder, listing, deposit, fence: work => this.withRailFence(work),
-        });
-        await this.journal.recordEvidence(order.orderId, "release", release, this.appConfig.chainId);
+        }), this.appConfig.chainId);
         const reputation = await buildReputationRegistration({
           order,
           listing,
@@ -2934,18 +2927,16 @@ export class StandardRailService {
       const transactionHash = settlement.transaction as Hex;
       await this.journal.recordSettlement(order.orderId, canonicalHash(settlement), transactionHash);
       order = await this.store.transition(order, "FACILITATOR_CONFIRMED", "facilitator_settlement_confirmed", { settlementTxHash: transactionHash });
-      const deposit = await this.evidence.proveDeposit({
+      const deposit = await this.journal.recordEvidence(order.orderId, "deposit", await this.evidence.proveDeposit({
         order,
         listing,
         transactionHash,
         paymentNonce: authorization.nonce,
-      });
-      await this.journal.recordEvidence(order.orderId, "deposit", deposit, this.appConfig.chainId);
+      }), this.appConfig.chainId);
       order = await this.store.transition(order, "DEPOSIT_FINAL", "deposit_evidence_final", { depositEvidenceHash: deposit.evidenceHash });
-      const release = await this.evidence.releaseAndProve({
+      const release = await this.journal.recordEvidence(order.orderId, "release", await this.evidence.releaseAndProve({
         order, listing, deposit, fence: work => this.withRailFence(work),
-      });
-      await this.journal.recordEvidence(order.orderId, "release", release, this.appConfig.chainId);
+      }), this.appConfig.chainId);
       const reputation = await buildReputationRegistration({
         order,
         listing,
