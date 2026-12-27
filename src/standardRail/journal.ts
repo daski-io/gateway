@@ -7,6 +7,70 @@ import { parseStandardRailDispatchV2 } from "./wireContracts.js";
 
 const bytes = (value: Hex): Buffer => Buffer.from(value.slice(2), "hex");
 
+interface EvidenceRow {
+  transaction_hash: Hex;
+  block_number: string;
+  block_hash: Hex;
+  transaction_index: number;
+  log_index: number;
+  evidence_hash: Buffer;
+  canonical_evidence: Record<string, unknown>;
+  source_fingerprints: string[];
+}
+const EVIDENCE_COLUMNS = `transaction_hash,block_number::text,block_hash,transaction_index,log_index,
+              evidence_hash,canonical_evidence,source_fingerprints`;
+
+/** A recorded proof, read back only while its content still has its hash. */
+function evidenceFromRow(row: EvidenceRow, kind: "deposit" | "release"): EvidenceResult | ReleaseEvidenceResult {
+  const evidenceHash = `0x${row.evidence_hash.toString("hex")}` as Hex;
+  if (canonicalHash(row.canonical_evidence) !== evidenceHash) {
+    throw new Error(`Persisted ${kind} evidence hash is invalid`);
+  }
+  const base: EvidenceResult = {
+    transactionHash: row.transaction_hash,
+    blockNumber: BigInt(row.block_number),
+    blockHash: row.block_hash,
+    transactionIndex: row.transaction_index,
+    logIndex: row.log_index,
+    evidenceHash,
+    canonicalEvidence: row.canonical_evidence,
+    sources: row.source_fingerprints,
+  };
+  if (kind === "deposit") return base;
+  const observations = row.canonical_evidence.observations;
+  if (!Array.isArray(observations) || observations.length === 0) {
+    throw new Error("Persisted release evidence has no observations");
+  }
+  const allocations = observations.map((entry) => {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+      throw new Error("Persisted release evidence observation is invalid");
+    }
+    const allocation = (entry as Record<string, unknown>).allocation;
+    if (!allocation || typeof allocation !== "object" || Array.isArray(allocation)) {
+      throw new Error("Persisted release allocation is invalid");
+    }
+    return allocation as Record<string, unknown>;
+  });
+  const values = allocations.map((allocation) => ({
+    providerNetAmount: String(allocation.providerNetAmount),
+    daskiCommissionAmount: String(allocation.daskiCommissionAmount),
+    releaseSequence: String(allocation.releaseSequence),
+  }));
+  if (
+    values.some((value) =>
+      !/^[1-9][0-9]*$/.test(value.providerNetAmount) ||
+      !/^[1-9][0-9]*$/.test(value.daskiCommissionAmount) ||
+      !/^[1-9][0-9]*$/.test(value.releaseSequence)
+    ) || new Set(values.map((value) => canonicalHash(value))).size !== 1
+  ) throw new Error("Persisted release allocations disagree");
+  return {
+    ...base,
+    providerNetAmount: BigInt(values[0]!.providerNetAmount),
+    daskiCommissionAmount: BigInt(values[0]!.daskiCommissionAmount),
+    releaseSequence: BigInt(values[0]!.releaseSequence),
+  };
+}
+
 export class StandardRailJournal {
   constructor(private readonly pool: Pool) {}
 
@@ -72,12 +136,22 @@ export class StandardRailJournal {
     if (result.rowCount !== 1) throw new Error("SETTLEMENT_RESPONSE_EQUIVOCATION");
   }
 
-  async recordEvidence(
+  /**
+   * Records a proof and returns the one on record, which the order continues
+   * with. An order holds one proof per chain event. Proving the event again
+   * can word it differently (another endpoint, another gateway version), so a
+   * proof already recorded for it is kept and returned: refusing the new one
+   * stranded a paid order whose first attempt stopped before its transition.
+   * The two must agree on the event's position and the order's share.
+   */
+  async recordEvidence<T extends EvidenceResult>(
     orderId: string,
     kind: "deposit" | "release",
-    result: EvidenceResult,
+    result: T,
     chainId: number,
-  ): Promise<void> {
+  ): Promise<T> {
+    const recorded = await this.recordedEvidence(orderId, kind, result);
+    if (recorded) return recorded as T;
     const inserted = await this.pool.query(
       `INSERT INTO standard_chain_evidence (
         evidence_hash,order_id,evidence_kind,chain_id,block_number,block_hash,
@@ -96,6 +170,33 @@ export class StandardRailJournal {
       ],
     );
     if (inserted.rowCount !== 1) throw new Error("CHAIN_EVIDENCE_REPLAYED_ACROSS_ORDERS");
+    return result;
+  }
+
+  private async recordedEvidence(
+    orderId: string,
+    kind: "deposit" | "release",
+    result: EvidenceResult,
+  ): Promise<EvidenceResult | ReleaseEvidenceResult | null> {
+    const found = await this.pool.query<EvidenceRow>(
+      `SELECT ${EVIDENCE_COLUMNS}
+         FROM standard_chain_evidence
+        WHERE order_id=$1 AND evidence_kind=$2 AND transaction_hash=$3 AND log_index=$4`,
+      [orderId, kind, result.transactionHash, result.logIndex],
+    );
+    if (!found.rows[0]) return null;
+    const recorded = evidenceFromRow(found.rows[0], kind);
+    const share = (value: EvidenceResult) => {
+      const { providerNetAmount, daskiCommissionAmount, releaseSequence } = value as Partial<ReleaseEvidenceResult>;
+      return [providerNetAmount, daskiCommissionAmount, releaseSequence].join(":");
+    };
+    if (
+      recorded.blockNumber !== result.blockNumber ||
+      recorded.blockHash.toLowerCase() !== result.blockHash.toLowerCase() ||
+      recorded.transactionIndex !== result.transactionIndex ||
+      share(recorded) !== share(result)
+    ) throw new Error("RECORDED_CHAIN_EVIDENCE_DISAGREES");
+    return recorded;
   }
 
   async loadEvidence(orderId: string, kind: "deposit"): Promise<EvidenceResult>;
@@ -104,71 +205,15 @@ export class StandardRailJournal {
     orderId: string,
     kind: "deposit" | "release",
   ): Promise<EvidenceResult | ReleaseEvidenceResult> {
-    const result = await this.pool.query<{
-      transaction_hash: Hex;
-      block_number: string;
-      block_hash: Hex;
-      transaction_index: number;
-      log_index: number;
-      evidence_hash: Buffer;
-      canonical_evidence: Record<string, unknown>;
-      source_fingerprints: string[];
-    }>(
-      `SELECT transaction_hash,block_number::text,block_hash,transaction_index,log_index,
-              evidence_hash,canonical_evidence,source_fingerprints
+    const result = await this.pool.query<EvidenceRow>(
+      `SELECT ${EVIDENCE_COLUMNS}
          FROM standard_chain_evidence WHERE order_id=$1 AND evidence_kind=$2
          ORDER BY observed_at DESC LIMIT 1`,
       [orderId, kind],
     );
     const row = result.rows[0];
     if (!row) throw new Error(`Missing ${kind} evidence for recovery`);
-    const evidenceHash = `0x${row.evidence_hash.toString("hex")}` as Hex;
-    if (canonicalHash(row.canonical_evidence) !== evidenceHash) {
-      throw new Error(`Persisted ${kind} evidence hash is invalid`);
-    }
-    const base: EvidenceResult = {
-      transactionHash: row.transaction_hash,
-      blockNumber: BigInt(row.block_number),
-      blockHash: row.block_hash,
-      transactionIndex: row.transaction_index,
-      logIndex: row.log_index,
-      evidenceHash,
-      canonicalEvidence: row.canonical_evidence,
-      sources: row.source_fingerprints,
-    };
-    if (kind === "deposit") return base;
-    const observations = row.canonical_evidence.observations;
-    if (!Array.isArray(observations) || observations.length === 0) {
-      throw new Error("Persisted release evidence has no observations");
-    }
-    const allocations = observations.map((entry) => {
-      if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
-        throw new Error("Persisted release evidence observation is invalid");
-      }
-      const allocation = (entry as Record<string, unknown>).allocation;
-      if (!allocation || typeof allocation !== "object" || Array.isArray(allocation)) {
-        throw new Error("Persisted release allocation is invalid");
-      }
-      return allocation as Record<string, unknown>;
-    });
-    const values = allocations.map((allocation) => ({
-      providerNetAmount: String(allocation.providerNetAmount),
-      daskiCommissionAmount: String(allocation.daskiCommissionAmount),
-      releaseSequence: String(allocation.releaseSequence),
-    }));
-    if (
-      values.some((value) =>
-        !/^[1-9][0-9]*$/.test(value.providerNetAmount) ||
-        !/^[1-9][0-9]*$/.test(value.daskiCommissionAmount) ||
-        !/^[1-9][0-9]*$/.test(value.releaseSequence)
-      ) || new Set(values.map((value) => canonicalHash(value))).size !== 1
-    ) throw new Error("Persisted release allocations disagree");
-    return {
-      ...base,
-      providerNetAmount: BigInt(values[0]!.providerNetAmount),
-      daskiCommissionAmount: BigInt(values[0]!.daskiCommissionAmount),
-      releaseSequence: BigInt(values[0]!.releaseSequence),
-    };
+    return evidenceFromRow(row, kind);
   }
 
   async settlementResponseHash(orderId: string): Promise<Hex> {
