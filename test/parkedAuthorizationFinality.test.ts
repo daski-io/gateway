@@ -3,7 +3,7 @@ import { StandardChainEvidence } from "../src/standardRail/evidence.js";
 import { LogScanPositions } from "../src/standardRail/logScanPositions.js";
 const hash = `0x${"ab".repeat(32)}` as const;
 const payer = `0x${"22".repeat(20)}` as const;
-const args = { token: payer, payer, nonce: hash, validBefore: 500, fromBlock: 1n };
+const args = { token: payer, payer, nonce: hash, validBefore: 500, fromBlock: 1n, orderCreatedAt: new Date(0) };
 function harness(timestamp: bigint, used: boolean, canceled: boolean) {
   const client = { getBlock: vi.fn(async () => ({ number: 20n, hash, timestamp })),
     readContract: vi.fn(async () => used) };

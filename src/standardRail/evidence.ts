@@ -15,6 +15,7 @@ import {
 } from "viem";
 import type { FacilitatorNonceLock } from "./facilitatorNonceLock.js";
 import type { StandardRailConfig } from "./config.js";
+import { classifyRpcFailure } from "../rpc/classification.js";
 import { withRpcFailover } from "../rpc/failover.js";
 import { orderedRpcTransport } from "../rpc/orderedTransport.js";
 import { rpcReadTransport } from "../rpc/readTransport.js";
@@ -25,6 +26,7 @@ import { hasRequiredConfirmations } from "./finality.js";
 import type { StandardListing, StandardOrderRecord } from "./types.js";
 import { loadLogsPaged, loadNewestLogs } from "./chainLogPagination.js";
 import { LogScanPositions } from "./logScanPositions.js";
+import { orderScanStart } from "./orderScanStart.js";
 import type { SanctionsListStatus, SanctionsScreeningList } from "./sanctionsList.js";
 import {
   assertActivationCheckpoint,
@@ -133,7 +135,11 @@ function positioned(event: {
   };
 }
 
-/** One order's log search: its event, token, authorization and first block. */
+/**
+ * One order's log search: its event, token, authorization and the first block
+ * its listing could sell in. Not the block the search started from: that is
+ * placed by the order's age, so it would name a new search on every visit.
+ */
 function logScanKey(event: "settlement" | "cancellation", token: Address, payer: Address, nonce: Hex, origin: bigint): string {
   return [event, getAddress(token), getAddress(payer), nonce.toLowerCase(), origin.toString()].join(":");
 }
@@ -499,7 +505,7 @@ export class StandardChainEvidence {
 
   /** A used nonce is never labeled unpaid: it may mean payment or cancellation. */
   async proveAuthorizationUnpaid(args: {
-    token: Address; payer: Address; nonce: Hex; validBefore: number; fromBlock: bigint;
+    token: Address; payer: Address; nonce: Hex; validBefore: number; fromBlock: bigint; orderCreatedAt: Date;
     onObserved?: (observation: Record<string, unknown>) => Promise<void>;
   }): Promise<Record<string, unknown> | null> {
     return this.observe("evidence.authorizationUnpaid", async ({ client }) => {
@@ -518,7 +524,11 @@ export class StandardChainEvidence {
         // that found nothing (LogScanPositions), still to the finality tag.
         const scan = logScanKey("cancellation", args.token, args.payer, args.nonce, args.fromBlock);
         const cancellations = await this.boundedLogs({
-          fromBlock: this.logScans.fromBlock(scan, args.fromBlock), toBlock: block.number,
+          fromBlock: await this.authorizationScanFrom(client, {
+            scan, token: args.token, payer: args.payer, nonce: args.nonce,
+            origin: args.fromBlock, toBlock: block.number, orderCreatedAt: args.orderCreatedAt,
+          }),
+          toBlock: block.number,
           maxEvents: this.config.manifest.chainEvidencePolicy.payload.maximumLogPageEvents,
           load: (fromBlock, toBlock) => client.getLogs({
             address: args.token, event: parseAbiItem("event AuthorizationCanceled(address indexed authorizer,bytes32 indexed nonce)"),
@@ -542,6 +552,7 @@ export class StandardChainEvidence {
     listing: StandardListing;
     payer: Address;
     nonce: Hex;
+    orderCreatedAt: Date;
   }): Promise<Hex | null> {
     return this.observe("evidence.findSettlement", async ({ client }) => {
       const token = getAddress(args.listing.commitment.payload.canonicalToken);
@@ -549,7 +560,7 @@ export class StandardChainEvidence {
       // The token marks an authorization used in the call that emits its
       // AuthorizationUsed event, and the mark never clears. Unused at this
       // head means no such event at or below it, so the scan below, a request
-      // per 10,000 blocks since the splitter's activation, is skipped. An
+      // per 10,000 blocks since about the order's creation, is skipped. An
       // unpaid order is visited on every recovery pass until it closes; on
       // 2026-11-28 one stuck sandbox order repeated that scan for 14 hours
       // and used up the RPC provider's daily quota.
@@ -563,13 +574,16 @@ export class StandardChainEvidence {
       if (!used) return null;
       // Used with no AuthorizationUsed event is a cancellation, and a
       // cancelled nonce is never used afterwards, so such an order scans in
-      // vain on every visit until it closes. The first visit scans from the
-      // splitter's activation; later ones only the blocks after the last
-      // scan that found nothing (LogScanPositions).
+      // vain on every visit until it closes. The first visit scans from
+      // shortly before the order (orderScanStart); later ones only the
+      // blocks after the last scan that found nothing (LogScanPositions).
       const origin = BigInt(args.listing.manifest.payload.splitterActivationBlockNumber) + 1n;
       const scan = logScanKey("settlement", token, args.payer, args.nonce, origin);
       const logs = await this.boundedLogs({
-        fromBlock: this.logScans.fromBlock(scan, origin),
+        fromBlock: await this.authorizationScanFrom(client, {
+          scan, token, payer: args.payer, nonce: args.nonce,
+          origin, toBlock: head, orderCreatedAt: args.orderCreatedAt,
+        }),
         toBlock: head,
         maxEvents: this.config.manifest.chainEvidencePolicy.payload.maximumLogPageEvents,
         load: (fromBlock, toBlock) => client.getLogs({
@@ -589,6 +603,38 @@ export class StandardChainEvidence {
       }
       return logs[0]!.transactionHash;
     });
+  }
+
+  /**
+   * The block a search for a used authorization's event reads from: just
+   * below its last clean scan, or on a first search shortly before the order.
+   * An endpoint that cannot give the authorization's earlier state (none
+   * kept, a refusal, too slow) leaves the search at `origin`, so no event can
+   * be missed. A failure of the moment fails the visit, as at any other read
+   * here, and the failover retries it: the whole history would only load the
+   * endpoint further.
+   */
+  private async authorizationScanFrom(
+    client: (typeof this.clients)[number]["client"],
+    args: { scan: string; token: Address; payer: Address; nonce: Hex; origin: bigint; toBlock: bigint; orderCreatedAt: Date },
+  ): Promise<bigint> {
+    if (this.logScans.has(args.scan)) return this.logScans.fromBlock(args.scan, args.origin);
+    try {
+      return await orderScanStart({
+        origin: args.origin,
+        toBlock: args.toBlock,
+        orderCreatedAt: args.orderCreatedAt,
+        unusedAt: async (blockNumber) => await client.readContract({
+          address: args.token, abi: transferAuthorizationAbi, functionName: "authorizationState",
+          args: [args.payer, args.nonce], blockNumber,
+        }) === false,
+      });
+    } catch (error) {
+      const { reason } = classifyRpcFailure(error);
+      if (["rate_limited", "queue", "aborted", "network", "http_5xx"].includes(reason)) throw error;
+      logger.warn("authorization search reads the listing's whole history", { reason });
+      return args.origin;
+    }
   }
 
   /**
