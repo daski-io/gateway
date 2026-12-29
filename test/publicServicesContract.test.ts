@@ -26,8 +26,9 @@ function registrationFromFixture(): StoredRegistration {
     throw new Error("public services fixture requires a validation timestamp");
   }
   const skills = expected.skills.map((skill) => {
-    const { listing, ...published } = skill;
+    const { listing, startsPurchase, ...published } = skill;
     void listing;
+    void startsPurchase;
     return published;
   });
   return {
@@ -55,6 +56,7 @@ function registrationFromFixture(): StoredRegistration {
       description: expected.description,
       legal: expected.legal,
       service: expected.service,
+      listing: expected.listing,
       standardRail: expected.standardRail,
       serviceContractHash: hash("1"),
       skillContractSetHash: hash("2"),
@@ -137,17 +139,40 @@ describe("public v3 services contract", () => {
         registrationFromFixture(),
         new Map(),
         CATALOG_ACTIONS,
-        fixture.services[0].providerWebsiteUrl,
+        { websiteUrl: fixture.services[0].providerWebsiteUrl, logoUrl: fixture.services[0].providerLogoUrl },
       )],
     }).toEqual(fixture);
     expect(fixture.services[0].skills[0]).toMatchObject({ acceptingNewOrders: true });
     expect(fixture.services[0].skills[0].contract).not.toHaveProperty("acceptingNewOrders");
   });
 
-  it("carries the provider's website from its registration file on the index and the detail view", async () => {
+  it("marks only a paid skill that needs no owned asset as starting a purchase", () => {
     const registration = registrationFromFixture();
-    const website = fixture.services[0].providerWebsiteUrl;
-    const file = `data:application/json;base64,${Buffer.from(JSON.stringify({ external_url: website })).toString("base64")}`;
+    const [skill] = registration.card.skills;
+    const mark = (paymentRequired: boolean, requiresAssetOwnership: boolean) => {
+      // A card cannot set the mark itself: the signed contract decides it.
+      registration.card.skills = [{
+        ...skill, startsPurchase: !paymentRequired,
+        contract: { ...skill.contract, paymentRequired, requiresAssetOwnership },
+      } as typeof skill];
+      return publicServiceView(registration).skills[0].startsPurchase;
+    };
+    expect(mark(true, false)).toBe(true);
+    expect(mark(true, true)).toBe(false);
+    expect(mark(false, false)).toBe(false);
+  });
+
+  it("leaves the listing key out when the card gives no listing", () => {
+    const registration = registrationFromFixture();
+    delete registration.card.listing;
+    expect(publicServiceView(registration)).not.toHaveProperty("listing");
+  });
+
+  it("carries the provider's website and logo from its registration file on the index and the detail view", async () => {
+    const registration = registrationFromFixture();
+    const { providerWebsiteUrl, providerLogoUrl } = fixture.services[0];
+    const provider = { websiteUrl: providerWebsiteUrl, logoUrl: providerLogoUrl };
+    const file = `data:application/json;base64,${Buffer.from(JSON.stringify({ external_url: providerWebsiteUrl, image: providerLogoUrl })).toString("base64")}`;
     const marketplace = {
       getAgentUri: vi.fn(async () => file),
       getProvider: vi.fn(async () => ({ agentId: registration.providerAgentId, standardReputation: PROVIDER_REPUTATION })),
@@ -167,9 +192,9 @@ describe("public v3 services contract", () => {
       {} as never,
     );
     expect((await service.listPublic(25)).services).toEqual([
-      publicServiceView(registration, new Map(), undefined, website),
+      publicServiceView(registration, new Map(), undefined, provider),
     ]);
-    expect(await service.getPublic(registration.serviceId)).toMatchObject({ providerWebsiteUrl: website });
+    expect(await service.getPublic(registration.serviceId)).toMatchObject({ providerWebsiteUrl, providerLogoUrl });
     // One chain read: the detail view answered from the index's read.
     expect(marketplace.getAgentUri).toHaveBeenCalledTimes(1);
     expect(marketplace.getAgentUri).toHaveBeenCalledWith(BigInt(registration.providerAgentId));
@@ -177,8 +202,9 @@ describe("public v3 services contract", () => {
 
   it("filters the index by provider only when asked, and refuses a malformed provider", async () => {
     const registration = registrationFromFixture();
-    const website = fixture.services[0].providerWebsiteUrl;
-    const file = `data:application/json;base64,${Buffer.from(JSON.stringify({ external_url: website })).toString("base64")}`;
+    const { providerWebsiteUrl, providerLogoUrl } = fixture.services[0];
+    const provider = { websiteUrl: providerWebsiteUrl, logoUrl: providerLogoUrl };
+    const file = `data:application/json;base64,${Buffer.from(JSON.stringify({ external_url: providerWebsiteUrl, image: providerLogoUrl })).toString("base64")}`;
     const marketplace = { getAgentUri: vi.fn(async () => file) };
     const store = { listPublic: vi.fn(async (_limit: number, _providerAgentId?: string | null) => [registration]) };
     const service = new ServiceRegistrationService(
@@ -202,7 +228,7 @@ describe("public v3 services contract", () => {
       expect(unfiltered.status).toBe(200);
       expect(unfiltered.headers.get("cache-control")).toBe("public, max-age=30, stale-while-revalidate=300");
       const body = await unfiltered.text();
-      expect(body).toBe(JSON.stringify({ services: [publicServiceView(registration, new Map(), undefined, website)] }));
+      expect(body).toBe(JSON.stringify({ services: [publicServiceView(registration, new Map(), undefined, provider)] }));
       expect(store.listPublic).toHaveBeenLastCalledWith(50, null);
       await fetch(base + "?limit=100");
       expect(store.listPublic).toHaveBeenLastCalledWith(100, null);

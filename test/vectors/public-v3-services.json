@@ -4,6 +4,7 @@
       "gatewayRegistrationId": "4ce2f9c8-2980-49ad-a919-3e0acf1ea4e7",
       "providerAgentId": "41",
       "providerWebsiteUrl": "https://example-research.example/",
+      "providerLogoUrl": "https://example-research.example/logo.svg",
       "serviceId": "0xabababababababababababababababababababababababababababababababab",
       "agentCardUrl": "https://provider.example/agent-cards/lab-analysis.json",
       "providerPayee": "0x1212121212121212121212121212121212121212",
@@ -28,6 +29,25 @@
         "lifecycle": "active",
         "turnaroundEstimate": "3-5 business days",
         "acceptingNewOrders": true
+      },
+      "listing": {
+        "fulfilledBy": {
+          "name": "Example Laboratory",
+          "websiteUrl": "https://laboratory.example/",
+          "logoUrl": "https://provider.example/partner-logos/laboratory.png"
+        },
+        "priceTerm": {
+          "unit": "month",
+          "count": 6
+        },
+        "beforeYouBuy": {
+          "asksFor": [
+            "The sample's name and what to test it for"
+          ],
+          "goodToKnow": [
+            "A paid order can't be cancelled."
+          ]
+        }
       },
       "standardRail": {
         "origin": "https://provider.example/",
@@ -75,6 +95,7 @@
             "deadlines": {},
             "assetAction": null
           },
+          "startsPurchase": true,
           "listing": {
             "listingId": "listing-lab-analysis",
             "listingKey": "0xefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef",

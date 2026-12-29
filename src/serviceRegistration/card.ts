@@ -14,6 +14,7 @@ import {
   parseAssetAction,
   parseUsdcPricing,
 } from "./contractValidation.js";
+import { parseListingPresentation } from "./listingPresentation.js";
 
 export const DASKI_CONTRACT_EXTENSION_URI = "https://daski.io/a2a/v2";
 const DASKI_SERVICE_EXTENSION_URI = "https://daski.io/a2a/v1";
@@ -466,6 +467,7 @@ export function parseProviderServiceCard(
     legal,
     skillContractSetHash,
   });
+  const listing = parseListingPresentation(serviceExtension.listing);
   return {
     name: text(card.name, "service name", 160),
     description: multilineText(card.description, "service description", 32_000),
@@ -511,5 +513,6 @@ export function parseProviderServiceCard(
       new Set(skills.map((skill) => skill.skillId)),
       cardOrigin,
     ),
+    ...(listing ? { listing } : {}),
   };
 }
