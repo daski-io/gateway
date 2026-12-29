@@ -138,6 +138,12 @@ export interface ListingPriceTerm {
   count: number;
 }
 
+/** The least a first purchase costs now, in atomic USDC. Display only: the quote sets the price. */
+export interface ListingStartingPrice {
+  currency: "USDC";
+  amountAtomic: string;
+}
+
 /**
  * Optional display information about a service (listingPresentation.ts). It
  * binds nothing and is outside every hashed contract.
@@ -146,6 +152,7 @@ export interface ServiceListingPresentation {
   /** The company that does the work, when it is not the seller. */
   fulfilledBy?: ListingCompany;
   priceTerm?: ListingPriceTerm;
+  startingPrice?: ListingStartingPrice;
   /** What the agent will ask the buyer for, and the conditions worth knowing first. */
   beforeYouBuy?: { asksFor: string[]; goodToKnow: string[] };
 }
