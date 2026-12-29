@@ -25,7 +25,11 @@ import {
 import { parseProviderServiceCard } from "./card.js";
 import { SCHEMA_BUDGET_QUARANTINE_CODE } from "./store.js";
 import { fetchProviderCardJson } from "./cardFetch.js";
-import { ProviderWebsites } from "./providerWebsite.js";
+import {
+  NO_PROVIDER_PRESENTATION,
+  ProviderPresentations,
+  type ProviderPresentation,
+} from "./providerPresentation.js";
 import type { RegistrationEvidenceVerifier } from "./evidence.js";
 import {
   computeServiceId,
@@ -248,8 +252,8 @@ export function publicServiceView(
     runtimeCommitment: unknown;
   }> = new Map(),
   assetActions: readonly AssetActionDefinitionV1[] = [],
-  // The provider's website from its ERC-8004 registration file (providerWebsite.ts).
-  providerWebsiteUrl: string | null = null,
+  // The provider's website and logo from its ERC-8004 registration file (providerPresentation.ts).
+  provider: ProviderPresentation = NO_PROVIDER_PRESENTATION,
 ) {
   const listings = new Map(record.prepared.listings.map((item) => [item.skillId, item]));
   const ownerActions = ownerActionsView(record, assetActions);
@@ -260,7 +264,8 @@ export function publicServiceView(
   return {
     gatewayRegistrationId: record.registrationId,
     providerAgentId: record.providerAgentId,
-    providerWebsiteUrl,
+    providerWebsiteUrl: provider.websiteUrl,
+    providerLogoUrl: provider.logoUrl,
     serviceId: record.serviceId,
     agentCardUrl: record.agentCardUrl,
     providerPayee: record.providerPayee,
@@ -268,12 +273,17 @@ export function publicServiceView(
     name: record.card.name,
     description: record.card.description,
     service: record.card.service,
+    // Display information, present only when the card gives some.
+    ...(record.card.listing ? { listing: record.card.listing } : {}),
     standardRail: record.card.standardRail,
     skills: record.card.skills.map((skill) => {
       const listing = listings.get(skill.skillId)!;
       const commitment = runtimeCommitments.get(listing.listingId) ?? null;
       return {
         ...skill,
+        // Whether a buyer can start with this skill: a paid one that needs no
+        // asset bought before. A renewal or a change of an owned asset does not.
+        startsPurchase: skill.contract.paymentRequired && !skill.contract.requiresAssetOwnership,
         listing: {
           listingId: listing.listingId,
           listingKey: listing.listingKey,
@@ -302,7 +312,7 @@ export class ServiceRegistrationService {
   private activeRegistrationWork = 0;
   private readonly evidenceWork = new Map<string, Promise<void>>();
   private activationListener: ((record: StoredRegistration) => void) | null = null;
-  private readonly providerWebsites: ProviderWebsites;
+  private readonly providerPresentations: ProviderPresentations;
 
   constructor(
     private readonly config: Config,
@@ -316,7 +326,7 @@ export class ServiceRegistrationService {
     // activation and refresh keep the live `marketplace`.
     private readonly publicMarketplace: MarketplaceChainReader = marketplace,
   ) {
-    this.providerWebsites = new ProviderWebsites(publicMarketplace, cardLoader);
+    this.providerPresentations = new ProviderPresentations(publicMarketplace, cardLoader);
   }
 
   policy() {
@@ -982,7 +992,7 @@ export class ServiceRegistrationService {
       this.store.listPublic(limit, providerAgentId),
       this.activeAssetActions(),
     ]);
-    const websites = await this.providerWebsites.websites(
+    const providers = await this.providerPresentations.presentations(
       records.map((record) => record.providerAgentId),
     );
     return {
@@ -990,7 +1000,7 @@ export class ServiceRegistrationService {
         record,
         new Map(),
         actions.get(record.providerAgentId),
-        websites.get(record.providerAgentId) ?? null,
+        providers.get(record.providerAgentId),
       )),
     };
   }
@@ -1053,8 +1063,8 @@ export class ServiceRegistrationService {
           runtimeCommitment: item.runtimeCommitment,
         }] as const),
     );
-    const [websites, reputation] = await Promise.all([
-      this.providerWebsites.websites([record.providerAgentId]),
+    const [providers, reputation] = await Promise.all([
+      this.providerPresentations.presentations([record.providerAgentId]),
       this.publicReputation(record),
     ]);
     return {
@@ -1062,7 +1072,7 @@ export class ServiceRegistrationService {
         record,
         commitments,
         actions.get(record.providerAgentId),
-        websites.get(record.providerAgentId) ?? null,
+        providers.get(record.providerAgentId),
       ),
       ...reputation,
     };

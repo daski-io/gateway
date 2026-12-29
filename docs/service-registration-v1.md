@@ -241,12 +241,55 @@ Operator visibility changes are authenticated and audited. Visibility affects
 discovery and future commerce only; it does not invalidate chain state or
 interrupt already admitted order recovery.
 
-## Provider website
+## Listing information
+
+A card may give buyers optional display information about its service, in
+`extensions["https://daski.io/a2a/v1"].listing`:
+
+```json
+"listing": {
+  "fulfilledBy": {
+    "name": "Example Laboratory",
+    "websiteUrl": "https://laboratory.example/",
+    "logoUrl": "https://provider.example/partner-logos/laboratory.png"
+  },
+  "priceTerm": { "unit": "year", "count": 1 },
+  "beforeYouBuy": {
+    "asksFor": ["The sample's name and what to test it for"],
+    "goodToKnow": ["A paid order can't be cancelled."]
+  }
+}
+```
+
+- `fulfilledBy` names the company that does the work, when it is not the
+  seller. `name` is one line of at most 80 characters. The URLs are optional:
+  credential-free HTTPS, at most 2,048 characters, without a fragment. A logo
+  reads best as a square image that works on white.
+- `priceTerm` is the period one price covers: `unit` is `day`, `month` or
+  `year`, `count` an integer from 1 to 120. It renews nothing.
+- `beforeYouBuy.asksFor` lists what the agent will ask the buyer for,
+  `goodToKnow` the conditions worth knowing before paying: up to 12 points
+  each, one line of at most 300 characters. It is information, not an
+  acknowledgement anyone makes.
+
+Every part is optional and outside every contract hash, so a card refresh
+updates it without a new signed revision. A malformed part is left out and
+never fails the card. `GET /public/v3/services` and
+`GET /public/v3/services/{serviceId}` carry the valid parts as a top-level
+`listing`, and leave the key out when there are none. The gateway does not
+review these claims or fetch the images.
+
+Each entry of those views' `skills` also carries `startsPurchase`: whether a
+buyer can start with that skill, which is a paid skill whose contract has
+`requiresAssetOwnership: false`. A renewal or a change of an owned asset does
+not start a purchase. The gateway derives it; a card cannot set it.
+
+## Provider website and logo
 
 `GET /public/v3/services` and `GET /public/v3/services/{serviceId}` carry a
-top-level `providerWebsiteUrl`: the `external_url` of the provider's ERC-8004
-registration file, the file its identity registry `tokenURI` names (one
-uncached chain read), or `null`. The gateway fetches an HTTPS file like an
+top-level `providerWebsiteUrl` and `providerLogoUrl`: the `external_url` and
+`image` of the provider's ERC-8004 registration file, the file its identity
+registry `tokenURI` names (one uncached chain read), or `null`. The gateway fetches an HTTPS file like an
 AgentCard (public addresses only, no redirects, at most 512 KiB, 10 seconds)
 and reads an inline `data:` file in place, refusing duplicate keys in either;
 it fetches no other scheme. Only a credential-free HTTPS URL of at most 2,048
@@ -254,9 +297,10 @@ characters without a fragment is shown. It is a display enrichment: an answer
 is used for an hour, a failed read keeps the last answer for up to 24 hours and
 is retried after five minutes, at most two reads (chain read and fetch
 together) run at once, and a view waits at most 1.5 seconds, only before a
-provider's first read, before showing `null`. It is not the A2A origin
-(`standardRail.origin`), which is an API endpoint. It carries no authority and
-no operator review: the provider's own file decides it.
+provider's first read, before showing `null`. The gateway never fetches the
+image itself. The website is not the A2A origin
+(`standardRail.origin`), which is an API endpoint. Neither carries authority
+or operator review: the provider's own file decides them.
 
 ## Pausing a service
 

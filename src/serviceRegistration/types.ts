@@ -125,6 +125,31 @@ export interface SupplementarySkillPresentation {
   fileInputs?: FreeSkillFileInput[];
 }
 
+/** A company named on a listing, with its own site and logo when given. */
+export interface ListingCompany {
+  name: string;
+  websiteUrl: string | null;
+  logoUrl: string | null;
+}
+
+/** The period one price covers, for example one year. Display only: it renews nothing. */
+export interface ListingPriceTerm {
+  unit: "day" | "month" | "year";
+  count: number;
+}
+
+/**
+ * Optional display information about a service (listingPresentation.ts). It
+ * binds nothing and is outside every hashed contract.
+ */
+export interface ServiceListingPresentation {
+  /** The company that does the work, when it is not the seller. */
+  fulfilledBy?: ListingCompany;
+  priceTerm?: ListingPriceTerm;
+  /** What the agent will ask the buyer for, and the conditions worth knowing first. */
+  beforeYouBuy?: { asksFor: string[]; goodToKnow: string[] };
+}
+
 export interface ProviderServiceCard {
   name: string;
   description: string;
@@ -158,6 +183,11 @@ export interface ProviderServiceCard {
    * Absent on cards stored before it existed; the next refresh fills it.
    */
   supplementarySkills?: SupplementarySkillPresentation[];
+  /**
+   * Present only when the card gives some, so the stored hash of every card
+   * without it is unchanged.
+   */
+  listing?: ServiceListingPresentation;
 }
 
 export interface GatewayListingPreparationV1 {

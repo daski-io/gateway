@@ -423,3 +423,62 @@ describe("free skill file inputs", () => {
     expect(Object.hasOwn(entry!, "fileInputs")).toBe(false);
   });
 });
+
+describe("service listing information", () => {
+  const LISTING = {
+    fulfilledBy: {
+      name: "Orbital Works",
+      websiteUrl: "https://works.example/",
+      logoUrl: "https://provider.example/partner-logos/works.png",
+    },
+    priceTerm: { unit: "year", count: 1 },
+    beforeYouBuy: { asksFor: ["The slot you want"], goodToKnow: ["A paid order can't be cancelled."] },
+  };
+
+  function parsedWith(listing: unknown) {
+    const raw = card();
+    Object.assign(raw.extensions["https://daski.io/a2a/v1"], { listing });
+    return parseProviderServiceCard(raw, expected);
+  }
+
+  it("keeps a well-formed listing, outside every contract hash", () => {
+    const plain = parseProviderServiceCard(card(), expected);
+    const parsed = parsedWith(LISTING);
+    expect(parsed.listing).toStrictEqual(LISTING);
+    expect(parsed.serviceContractHash).toBe(plain.serviceContractHash);
+    expect(parsed.skillContractSetHash).toBe(plain.skillContractSetHash);
+    expect(listingReuseScopeHash(parsed)).toBe(listingReuseScopeHash(plain));
+  });
+
+  it("stores a card without a usable listing exactly as before", () => {
+    const plain = canonicalHash(parseProviderServiceCard(card(), expected));
+    for (const none of [
+      undefined, null, "text", [], {}, { unknown: 1 },
+      { fulfilledBy: { name: "" }, priceTerm: { unit: "week", count: 1 }, beforeYouBuy: { asksFor: [], goodToKnow: "x" } },
+    ]) {
+      const parsed = parsedWith(none);
+      expect(Object.hasOwn(parsed, "listing"), JSON.stringify(none)).toBe(false);
+      expect(canonicalHash(parsed)).toBe(plain);
+    }
+  });
+
+  it("leaves out a malformed part and keeps the rest", () => {
+    const { fulfilledBy, priceTerm, beforeYouBuy } = LISTING;
+    for (const name of [undefined, 7, " ", "two\nlines", "x".repeat(81), "lone \ud800"]) {
+      expect(parsedWith({ ...LISTING, fulfilledBy: { ...fulfilledBy, name } }).listing)
+        .toStrictEqual({ priceTerm, beforeYouBuy });
+    }
+    for (const bad of ["http://works.example/", "https://u:p@works.example/", "https://works.example/#x", "javascript:alert(1)", null]) {
+      expect(parsedWith({ fulfilledBy: { ...fulfilledBy, websiteUrl: bad, logoUrl: bad } }).listing)
+        .toStrictEqual({ fulfilledBy: { name: "Orbital Works", websiteUrl: null, logoUrl: null } });
+    }
+    for (const count of [undefined, 0, -1, 1.5, "1", 121]) {
+      expect(parsedWith({ ...LISTING, priceTerm: { unit: "year", count } }).listing)
+        .toStrictEqual({ fulfilledBy, beforeYouBuy });
+    }
+    expect(parsedWith({
+      beforeYouBuy: { asksFor: ["  Kept  ", "", 7, "x".repeat(301), "lone \udc00"], goodToKnow: Array(20).fill("Point") },
+    }).listing).toStrictEqual({ beforeYouBuy: { asksFor: ["Kept"], goodToKnow: Array(12).fill("Point") } });
+    expect(() => canonicalHash(parsedWith(LISTING))).not.toThrow();
+  });
+});

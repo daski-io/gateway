@@ -2,27 +2,28 @@ import type { MarketplaceChainReader } from "../marketplace/reader.js";
 import { assertNoDuplicateJsonKeys } from "../standardRail/canonical.js";
 import { logger } from "../util/logger.js";
 import { fetchProviderCardJson } from "./cardFetch.js";
+import { displayUrl } from "./listingPresentation.js";
 
 /*
- * A provider's website, as its ERC-8004 registration file states it in
- * `external_url`, for the public service views (`providerWebsiteUrl`). The
- * file is the one the identity registry's `tokenURI` names, read with one
- * uncached chain read, and fetched like an AgentCard: HTTPS to public
- * addresses only, no redirects, bounded size and time. An inline `data:` file
- * is read in place; no other scheme is fetched. Only a credential-free HTTPS
- * URL without a fragment is shown; anything else is no website.
+ * A provider's website and logo, as its ERC-8004 registration file states them
+ * in `external_url` and `image`, for the public service views
+ * (`providerWebsiteUrl`, `providerLogoUrl`). The file is the one the identity
+ * registry's `tokenURI` names, read with one uncached chain read, and fetched
+ * like an AgentCard: HTTPS to public addresses only, no redirects, bounded
+ * size and time. An inline `data:` file is read in place; no other scheme is fetched. Only a credential-free HTTPS
+ * URL without a fragment is shown; anything else is no website or no logo. The
+ * gateway passes the logo's address on and never fetches the image.
  *
  * A display enrichment: a provider's answer is used for an hour, a failed
  * read keeps the last answer for up to a day and is tried again after five
  * minutes, and a view never fails for it. A view waits briefly only before a
- * provider's very first read, then shows it without a website until a read
+ * provider's very first read, then shows it without either until a read
  * lands. At most two reads, chain read and fetch together, run at once, so
  * neither a cold catalog nor the hour all providers fall due crowds the chain
  * reader's lane. A failing provider is logged when it starts failing, not at
  * every retry.
  */
 
-const MAXIMUM_URL_LENGTH = 2_048;
 const MAXIMUM_INLINE_URI_LENGTH = 90_000;
 const MAXIMUM_INLINE_BYTES = 65_536;
 const FRESH_MS = 60 * 60_000;
@@ -32,22 +33,20 @@ const FIRST_READ_WAIT_MS = 1_500;
 const MAXIMUM_PROVIDERS = 1_000;
 const CONCURRENT_READS = 2;
 
-/** The website a registration file states, or null when it states none this gateway shows. */
-export function providerWebsite(registration: unknown): string | null {
-  if (!registration || typeof registration !== "object" || Array.isArray(registration)) return null;
-  const raw = (registration as Record<string, unknown>).external_url;
-  if (
-    typeof raw !== "string" || raw.length === 0 || raw.length > MAXIMUM_URL_LENGTH ||
-    raw.includes("#") || /[\s\u0000-\u001f\u007f]/.test(raw)
-  ) return null;
-  let url: URL;
-  try {
-    url = new URL(raw);
-  } catch {
-    return null;
+export interface ProviderPresentation {
+  websiteUrl: string | null;
+  logoUrl: string | null;
+}
+
+export const NO_PROVIDER_PRESENTATION: ProviderPresentation = Object.freeze({ websiteUrl: null, logoUrl: null });
+
+/** The website and logo a registration file states, each null when it states none this gateway shows. */
+export function providerPresentation(registration: unknown): ProviderPresentation {
+  if (!registration || typeof registration !== "object" || Array.isArray(registration)) {
+    return NO_PROVIDER_PRESENTATION;
   }
-  if (url.protocol !== "https:" || url.username || url.password || !url.hostname) return null;
-  return url.href.length <= MAXIMUM_URL_LENGTH ? url.href : null;
+  const file = registration as Record<string, unknown>;
+  return { websiteUrl: displayUrl(file.external_url), logoUrl: displayUrl(file.image) };
 }
 
 /** The JSON of an inline `data:` registration file, held to the rules of a fetched one. */
@@ -68,8 +67,8 @@ function inlineJson(uri: string): unknown {
 }
 
 interface Entry {
-  /** The last answer read; null when the file states no website. */
-  value: string | null;
+  /** The last answer read. */
+  value: ProviderPresentation;
   /** When that answer was read; null before any read succeeded. */
   readAt: number | null;
   /** When to read again; 0 before the first attempt. */
@@ -79,7 +78,7 @@ interface Entry {
   work: Promise<void> | null;
 }
 
-export class ProviderWebsites {
+export class ProviderPresentations {
   private readonly entries = new Map<string, Entry>();
   private readonly queue: Array<() => void> = [];
   private running = 0;
@@ -91,8 +90,8 @@ export class ProviderWebsites {
     private readonly firstReadWaitMs = FIRST_READ_WAIT_MS,
   ) {}
 
-  /** Each provider's website as known now; only a provider's first read is waited for, briefly. Never rejects. */
-  async websites(agentIds: readonly string[]): Promise<Map<string, string | null>> {
+  /** Each provider's website and logo as known now; only a provider's first read is waited for, briefly. Never rejects. */
+  async presentations(agentIds: readonly string[]): Promise<Map<string, ProviderPresentation>> {
     const unique = [...new Set(agentIds)];
     const firstReads: Promise<void>[] = [];
     for (const agentId of unique) {
@@ -114,9 +113,11 @@ export class ProviderWebsites {
     return new Map(unique.map((agentId) => [agentId, this.current(agentId)]));
   }
 
-  private current(agentId: string): string | null {
+  private current(agentId: string): ProviderPresentation {
     const entry = this.entries.get(agentId);
-    if (!entry || entry.readAt === null || this.now() - entry.readAt > STALE_LIMIT_MS) return null;
+    if (!entry || entry.readAt === null || this.now() - entry.readAt > STALE_LIMIT_MS) {
+      return NO_PROVIDER_PRESENTATION;
+    }
     return entry.value;
   }
 
@@ -124,7 +125,7 @@ export class ProviderWebsites {
     let entry = this.entries.get(agentId);
     if (!entry) {
       this.makeRoom();
-      entry = { value: null, readAt: null, next: 0, failing: false, work: null };
+      entry = { value: NO_PROVIDER_PRESENTATION, readAt: null, next: 0, failing: false, work: null };
       this.entries.set(agentId, entry);
     }
     if (entry.work) return entry.work;
@@ -141,7 +142,7 @@ export class ProviderWebsites {
       }, (error: unknown) => {
         target.next = this.now() + RETRY_MS;
         if (!target.failing) {
-          logger.warn("provider website unavailable", {
+          logger.warn("provider registration file unavailable", {
             providerAgentId: agentId,
             errorMessage: error instanceof Error ? error.message : String(error),
           });
@@ -164,13 +165,13 @@ export class ProviderWebsites {
     }
   }
 
-  private async read(agentId: string): Promise<string | null> {
+  private async read(agentId: string): Promise<ProviderPresentation> {
     const agentUri = await this.chain.getAgentUri(BigInt(agentId));
-    if (typeof agentUri !== "string" || agentUri.length === 0) return null;
-    if (agentUri.startsWith("data:")) return providerWebsite(inlineJson(agentUri));
-    // A file this gateway does not fetch (IPFS, plain HTTP) states no website it shows.
-    if (!agentUri.startsWith("https://")) return null;
-    return providerWebsite(await this.loadJson(agentUri));
+    if (typeof agentUri !== "string" || agentUri.length === 0) return NO_PROVIDER_PRESENTATION;
+    if (agentUri.startsWith("data:")) return providerPresentation(inlineJson(agentUri));
+    // A file this gateway does not fetch (IPFS, plain HTTP) states nothing it shows.
+    if (!agentUri.startsWith("https://")) return NO_PROVIDER_PRESENTATION;
+    return providerPresentation(await this.loadJson(agentUri));
   }
 
   private async limited<T>(task: () => Promise<T>): Promise<T> {

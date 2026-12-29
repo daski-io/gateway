@@ -158,7 +158,11 @@ steady-state prompt is `Use Daski to [your task]`.
   Names and descriptions come from the provider
   card's A2A skill list, refreshed with the card, and bind nothing; an owner
   action the card does not present shows its `actionId` as its name and a null
-  description. A failed admission read lists no owner actions.
+  description. A failed admission read lists no owner actions. Display
+  information a card gives about its service (who fulfills it, the period a
+  price covers, what to know before buying) is in `listing`, the seller's logo
+  in `providerLogoUrl`, and `skills[].startsPurchase` says which paid skills a
+  buyer can start with ([listing information](docs/service-registration-v1.md#listing-information)).
 - `GET /public/v3/providers/:agentId/approval` answers whether the gateway
   sells a hosted provider through an approval it made itself: `{ approved:
   true, approvedAt, record, recordHash }` with the stored, unsigned
