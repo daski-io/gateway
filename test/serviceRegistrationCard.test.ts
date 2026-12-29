@@ -432,6 +432,7 @@ describe("service listing information", () => {
       logoUrl: "https://provider.example/partner-logos/works.png",
     },
     priceTerm: { unit: "year", count: 1 },
+    startingPrice: { currency: "USDC", amountAtomic: "4800000" },
     beforeYouBuy: { asksFor: ["The slot you want"], goodToKnow: ["A paid order can't be cancelled."] },
   };
 
@@ -454,6 +455,7 @@ describe("service listing information", () => {
     const plain = canonicalHash(parseProviderServiceCard(card(), expected));
     for (const none of [
       undefined, null, "text", [], {}, { unknown: 1 },
+      { startingPrice: { currency: "USDC", amountAtomic: "0" } },
       { fulfilledBy: { name: "" }, priceTerm: { unit: "week", count: 1 }, beforeYouBuy: { asksFor: [], goodToKnow: "x" } },
     ]) {
       const parsed = parsedWith(none);
@@ -463,10 +465,10 @@ describe("service listing information", () => {
   });
 
   it("leaves out a malformed part and keeps the rest", () => {
-    const { fulfilledBy, priceTerm, beforeYouBuy } = LISTING;
+    const { fulfilledBy, priceTerm, startingPrice, beforeYouBuy } = LISTING;
     for (const name of [undefined, 7, " ", "two\nlines", "x".repeat(81), "lone \ud800"]) {
       expect(parsedWith({ ...LISTING, fulfilledBy: { ...fulfilledBy, name } }).listing)
-        .toStrictEqual({ priceTerm, beforeYouBuy });
+        .toStrictEqual({ priceTerm, startingPrice, beforeYouBuy });
     }
     for (const bad of ["http://works.example/", "https://u:p@works.example/", "https://works.example/#x", "javascript:alert(1)", null]) {
       expect(parsedWith({ fulfilledBy: { ...fulfilledBy, websiteUrl: bad, logoUrl: bad } }).listing)
@@ -474,8 +476,17 @@ describe("service listing information", () => {
     }
     for (const count of [undefined, 0, -1, 1.5, "1", 121]) {
       expect(parsedWith({ ...LISTING, priceTerm: { unit: "year", count } }).listing)
-        .toStrictEqual({ fulfilledBy, beforeYouBuy });
+        .toStrictEqual({ fulfilledBy, startingPrice, beforeYouBuy });
     }
+    for (const bad of [
+      "4800000", { currency: "USD", amountAtomic: "4800000" }, { amountAtomic: "4800000" }, { currency: "USDC" },
+      ...["0", "-1", "4.8", "048", " 1", "", 4_800_000, "9".repeat(79)].map((amountAtomic) => ({ currency: "USDC", amountAtomic })),
+    ]) {
+      expect(parsedWith({ ...LISTING, startingPrice: bad }).listing, JSON.stringify(bad))
+        .toStrictEqual({ fulfilledBy, priceTerm, beforeYouBuy });
+    }
+    // Only the two published fields are kept.
+    expect(parsedWith({ startingPrice: { ...startingPrice, note: "x" } }).listing).toStrictEqual({ startingPrice });
     expect(parsedWith({
       beforeYouBuy: { asksFor: ["  Kept  ", "", 7, "x".repeat(301), "lone \udc00"], goodToKnow: Array(20).fill("Point") },
     }).listing).toStrictEqual({ beforeYouBuy: { asksFor: ["Kept"], goodToKnow: Array(12).fill("Point") } });

@@ -40,6 +40,10 @@
           "unit": "month",
           "count": 6
         },
+        "startingPrice": {
+          "currency": "USDC",
+          "amountAtomic": "2500000"
+        },
         "beforeYouBuy": {
           "asksFor": [
             "The sample's name and what to test it for"

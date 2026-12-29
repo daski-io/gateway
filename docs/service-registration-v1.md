@@ -254,6 +254,7 @@ A card may give buyers optional display information about its service, in
     "logoUrl": "https://provider.example/partner-logos/laboratory.png"
   },
   "priceTerm": { "unit": "year", "count": 1 },
+  "startingPrice": { "currency": "USDC", "amountAtomic": "4800000" },
   "beforeYouBuy": {
     "asksFor": ["The sample's name and what to test it for"],
     "goodToKnow": ["A paid order can't be cancelled."]
@@ -267,6 +268,11 @@ A card may give buyers optional display information about its service, in
   reads best as a square image that works on white.
 - `priceTerm` is the period one price covers: `unit` is `day`, `month` or
   `year`, `count` an integer from 1 to 120. It renews nothing.
+- `startingPrice` is the least a first purchase of a quoted service costs now:
+  `currency` is `USDC`, `amountAtomic` a positive integer string in atomic
+  units (`"4800000"` is 4.80 USDC). State a price a buyer can really be
+  quoted, never an average or a past sale. It binds nothing: the signed quote
+  sets the price, and a skill's own `pricing` is what its contract says.
 - `beforeYouBuy.asksFor` lists what the agent will ask the buyer for,
   `goodToKnow` the conditions worth knowing before paying: up to 12 points
   each, one line of at most 300 characters. It is information, not an

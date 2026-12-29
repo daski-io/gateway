@@ -1,9 +1,9 @@
-import type { ListingCompany, ListingPriceTerm, ServiceListingPresentation } from "./types.js";
+import type { ListingCompany, ListingPriceTerm, ListingStartingPrice, ServiceListingPresentation } from "./types.js";
 
 /*
  * The optional `listing` object of a card's Daski v1 extension: who fulfills
- * the service, the period its price covers, and what a buyer should know
- * first. Display information only. It is outside every contract hash, binds
+ * the service, the period its price covers, the least a first purchase costs,
+ * and what a buyer should know first. Display information only. It is outside every contract hash, binds
  * no commerce and asks nothing of a buyer, so it is read leniently: a
  * malformed part is left out, and never fails the card.
  */
@@ -61,6 +61,15 @@ function priceTerm(value: unknown): ListingPriceTerm | null {
     : null;
 }
 
+/** A positive whole number of atomic USDC units, or null. */
+function startingPrice(value: unknown): ListingStartingPrice | null {
+  const item = object(value);
+  const amount = item?.amountAtomic;
+  return item?.currency === "USDC" && typeof amount === "string" && /^[1-9]\d{0,77}$/.test(amount)
+    ? { currency: "USDC", amountAtomic: amount }
+    : null;
+}
+
 function points(value: unknown): string[] {
   if (!Array.isArray(value)) return [];
   return value.slice(0, MAXIMUM_POINTS)
@@ -78,12 +87,14 @@ export function parseListingPresentation(value: unknown): ServiceListingPresenta
   if (!item) return undefined;
   const fulfilledBy = company(item.fulfilledBy);
   const term = priceTerm(item.priceTerm);
+  const starting = startingPrice(item.startingPrice);
   const before = object(item.beforeYouBuy);
   const asksFor = points(before?.asksFor);
   const goodToKnow = points(before?.goodToKnow);
   const listing: ServiceListingPresentation = {
     ...(fulfilledBy ? { fulfilledBy } : {}),
     ...(term ? { priceTerm: term } : {}),
+    ...(starting ? { startingPrice: starting } : {}),
     ...(asksFor.length + goodToKnow.length > 0 ? { beforeYouBuy: { asksFor, goodToKnow } } : {}),
   };
   return Object.keys(listing).length > 0 ? listing : undefined;
